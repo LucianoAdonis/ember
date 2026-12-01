@@ -1,0 +1,64 @@
+mod commands;
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
+
+use ember_core::store::Store;
+use tauri::Manager;
+
+pub struct AppState {
+    pub store: Mutex<Store>,
+    pub cancel: AtomicBool,
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let store = Store::open(&dir.join("ember.db"))?;
+            app.manage(AppState { store: Mutex::new(store), cancel: AtomicBool::new(false) });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_settings,
+            commands::save_settings,
+            commands::get_profile,
+            commands::save_profile,
+            commands::list_engines,
+            commands::save_engines,
+            commands::engine_presets,
+            commands::engine_models,
+            commands::list_characters,
+            commands::get_character,
+            commands::new_character,
+            commands::save_character,
+            commands::delete_character,
+            commands::import_card,
+            commands::export_card,
+            commands::list_chats,
+            commands::create_chat,
+            commands::update_chat,
+            commands::delete_chat,
+            commands::list_messages,
+            commands::edit_message,
+            commands::delete_message,
+            commands::rewind_to,
+            commands::branch_chat,
+            commands::set_active_variant,
+            commands::send_message,
+            commands::regenerate,
+            commands::stop_generation,
+            commands::suggest_replies,
+            commands::preview_reply,
+            commands::list_memories,
+            commands::add_memory,
+            commands::update_memory,
+            commands::delete_memory,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Ember");
+}
