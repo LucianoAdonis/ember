@@ -182,7 +182,13 @@ pub struct Consistency {
 
 impl Default for Consistency {
     fn default() -> Self {
-        Self { reminder: String::new(), auto_reminder: true, memory_slots: 12, summaries: true, recall_window: 6 }
+        Self {
+            reminder: String::new(),
+            auto_reminder: true,
+            memory_slots: 12,
+            summaries: true,
+            recall_window: 6,
+        }
     }
 }
 
@@ -199,7 +205,11 @@ pub struct Learned {
 
 impl Default for Learned {
     fn default() -> Self {
-        Self { style_notes: String::new(), liked_examples: Vec::new(), use_liked_examples: true }
+        Self {
+            style_notes: String::new(),
+            liked_examples: Vec::new(),
+            use_liked_examples: true,
+        }
     }
 }
 
@@ -397,10 +407,60 @@ impl Character {
             self.relationship.trust,
             self.content.romance,
         ];
-        if sliders.iter().chain(self.personality.custom.iter().map(|c| &c.value)).any(|v| *v > 100) {
+        if sliders
+            .iter()
+            .chain(self.personality.custom.iter().map(|c| &c.value))
+            .any(|v| *v > 100)
+        {
             return Err(Error::Invalid("Sliders go from 0 to 100.".into()));
         }
-        Ok(())
+        self.check_text_is_adult()
+    }
+
+    /// Refuses a sheet whose text anywhere describes the character as a minor, whatever
+    /// the age field says. The quoted phrase tells the user what to change.
+    pub fn check_text_is_adult(&self) -> Result<()> {
+        let text = self.all_text();
+        let reason = crate::adult::youth_reason(&text).or_else(|| {
+            crate::adult::name_comma_age(&text, &self.name)
+                .filter(|a| *a > 0 && *a < MIN_CHARACTER_AGE)
+                .map(|a| format!("\"{}, {a}\"", self.name))
+        });
+        match reason {
+            Some(r) => Err(Error::Invalid(format!(
+                "Ember only hosts adult characters, and this sheet describes a minor ({r}). Change that text to save."
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Every piece of free text on the sheet, one per line (not the avatar, ids or learned chat quotes).
+    pub fn all_text(&self) -> String {
+        fn walk(v: &serde_json::Value, out: &mut String) {
+            match v {
+                serde_json::Value::String(s) => {
+                    out.push_str(s);
+                    out.push('\n');
+                }
+                serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                serde_json::Value::Object(o) => {
+                    for (k, x) in o {
+                        if !matches!(
+                            k.as_str(),
+                            "id" | "avatar" | "learned" | "model" | "createdAt" | "updatedAt"
+                        ) {
+                            walk(x, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = String::new();
+        if let Ok(v) = serde_json::to_value(self) {
+            walk(&v, &mut out);
+        }
+        out
     }
 }
 
@@ -410,10 +470,36 @@ mod tests {
 
     #[test]
     fn minors_are_rejected() {
-        let c = Character { name: "A".into(), age: 17, ..Default::default() };
+        let c = Character {
+            name: "A".into(),
+            age: 17,
+            ..Default::default()
+        };
         assert!(c.validate().is_err());
-        let c = Character { name: "A".into(), age: 18, ..Default::default() };
+        let c = Character {
+            name: "A".into(),
+            age: 18,
+            ..Default::default()
+        };
         assert!(c.validate().is_ok());
+        let mut c = Character {
+            name: "A".into(),
+            age: 25,
+            ..Default::default()
+        };
+        c.lore.push(LoreEntry {
+            title: "x".into(),
+            text: "She is 15 years old.".into(),
+            ..Default::default()
+        });
+        assert!(c.validate().is_err());
+        let mut c = Character {
+            name: "A".into(),
+            age: 25,
+            ..Default::default()
+        };
+        c.appearance.body = "looks like a child".into();
+        assert!(c.validate().is_err());
     }
 
     #[test]

@@ -57,14 +57,22 @@ pub struct EngineConfig {
 
 pub const ANTHROPIC_VERSION: &str = "2026-10-21";
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-opus-5-5";
-pub const ANTHROPIC_MODELS: &[&str] =
-    &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
+pub const ANTHROPIC_MODELS: &[&str] = &[
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5",
+    "claude-fable-5-2",
+];
 
 impl EngineConfig {
     fn messages_url(&self) -> String {
         match self.kind {
             EngineKind::Bedrock => {
-                let region = if self.region.trim().is_empty() { "us-east-1" } else { self.region.trim() };
+                let region = if self.region.trim().is_empty() {
+                    "us-east-1"
+                } else {
+                    self.region.trim()
+                };
                 if self.base_url.trim().is_empty() {
                     format!("https://bedrock-mantle.{region}.api.aws/anthropic/v1/messages")
                 } else {
@@ -76,7 +84,11 @@ impl EngineConfig {
     }
 
     fn model_or_default(&self, s: &ModelSettings) -> String {
-        let m = if !s.model.is_empty() { s.model.clone() } else { self.default_model.clone() };
+        let m = if !s.model.is_empty() {
+            s.model.clone()
+        } else {
+            self.default_model.clone()
+        };
         match (self.kind, m.is_empty()) {
             (EngineKind::Anthropic, true) => ANTHROPIC_DEFAULT_MODEL.into(),
             (EngineKind::Bedrock, true) => format!("anthropic.{ANTHROPIC_DEFAULT_MODEL}"),
@@ -97,11 +109,36 @@ pub fn presets() -> Vec<EngineConfig> {
         region: String::new(),
     };
     vec![
-        p("lmstudio", "LM Studio", EngineKind::LmStudio, "http://127.0.0.1:1234/v1"),
-        p("ollama", "Ollama", EngineKind::Ollama, "http://127.0.0.1:11434/v1"),
-        p("llamacpp", "llama.cpp server", EngineKind::LlamaCpp, "http://127.0.0.1:8080/v1"),
-        p("koboldcpp", "KoboldCpp", EngineKind::KoboldCpp, "http://127.0.0.1:5001/v1"),
-        p("mlx", "MLX (mlx_lm.server)", EngineKind::Mlx, "http://127.0.0.1:8081/v1"),
+        p(
+            "lmstudio",
+            "LM Studio",
+            EngineKind::LmStudio,
+            "http://127.0.0.1:1234/v1",
+        ),
+        p(
+            "ollama",
+            "Ollama",
+            EngineKind::Ollama,
+            "http://127.0.0.1:11434/v1",
+        ),
+        p(
+            "llamacpp",
+            "llama.cpp server",
+            EngineKind::LlamaCpp,
+            "http://127.0.0.1:8080/v1",
+        ),
+        p(
+            "koboldcpp",
+            "KoboldCpp",
+            EngineKind::KoboldCpp,
+            "http://127.0.0.1:5001/v1",
+        ),
+        p(
+            "mlx",
+            "MLX (mlx_lm.server)",
+            EngineKind::Mlx,
+            "http://127.0.0.1:8081/v1",
+        ),
     ]
 }
 
@@ -117,10 +154,38 @@ pub fn cloud_presets() -> Vec<EngineConfig> {
         region: region.into(),
     };
     vec![
-        p("anthropic", "Claude API (Anthropic)", EngineKind::Anthropic, "https://api.anthropic.com/v1", ANTHROPIC_DEFAULT_MODEL, ""),
-        p("bedrock", "Amazon Bedrock (Claude)", EngineKind::Bedrock, "", "anthropic.claude-opus-5-5", "us-east-1"),
-        p("openrouter", "OpenRouter", EngineKind::OpenAiCloud, "https://openrouter.ai/api/v1", "", ""),
-        p("openai", "OpenAI", EngineKind::OpenAiCloud, "https://api.openai.com/v1", "", ""),
+        p(
+            "anthropic",
+            "Claude API (Anthropic)",
+            EngineKind::Anthropic,
+            "https://api.anthropic.com/v1",
+            ANTHROPIC_DEFAULT_MODEL,
+            "",
+        ),
+        p(
+            "bedrock",
+            "Amazon Bedrock (Claude)",
+            EngineKind::Bedrock,
+            "",
+            "anthropic.claude-opus-5-5",
+            "us-east-1",
+        ),
+        p(
+            "openrouter",
+            "OpenRouter",
+            EngineKind::OpenAiCloud,
+            "https://openrouter.ai/api/v1",
+            "",
+            "",
+        ),
+        p(
+            "openai",
+            "OpenAI",
+            EngineKind::OpenAiCloud,
+            "https://api.openai.com/v1",
+            "",
+            "",
+        ),
     ]
 }
 
@@ -137,7 +202,9 @@ fn client_for(cfg: &EngineConfig, timeout: Option<Duration>) -> Result<reqwest::
         return client(timeout);
     }
     // Local engines: never route them through a system proxy.
-    let mut b = reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).no_proxy();
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .no_proxy();
     if let Some(t) = timeout {
         b = b.timeout(t);
     }
@@ -145,7 +212,11 @@ fn client_for(cfg: &EngineConfig, timeout: Option<Duration>) -> Result<reqwest::
 }
 
 fn url(cfg: &EngineConfig, path: &str) -> String {
-    format!("{}/{}", cfg.base_url.trim_end_matches('/'), path.trim_start_matches('/'))
+    format!(
+        "{}/{}",
+        cfg.base_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
 }
 
 fn auth(req: reqwest::RequestBuilder, cfg: &EngineConfig) -> reqwest::RequestBuilder {
@@ -156,12 +227,17 @@ fn auth(req: reqwest::RequestBuilder, cfg: &EngineConfig) -> reqwest::RequestBui
     }
 }
 
-fn messages_api_request(cfg: &EngineConfig, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+fn messages_api_request(
+    cfg: &EngineConfig,
+    req: reqwest::RequestBuilder,
+) -> reqwest::RequestBuilder {
     let req = req.header("anthropic-version", ANTHROPIC_VERSION);
     match cfg.kind {
         // Bedrock API keys are sent as a bearer token.
         EngineKind::Bedrock => req.bearer_auth(&cfg.api_key),
-        _ => req.header("x-api-key", &cfg.api_key).header("anthropic-beta", "server-side-fallback-2026-07-01"),
+        _ => req
+            .header("x-api-key", &cfg.api_key)
+            .header("anthropic-beta", "server-side-fallback-2026-07-01"),
     }
 }
 
@@ -173,32 +249,56 @@ pub async fn list_models(cfg: &EngineConfig) -> Result<Vec<String>> {
     match cfg.kind {
         EngineKind::Bedrock => {
             // Bedrock has no model listing on this endpoint; a one-token call checks the key.
-            let s = ModelSettings { max_tokens: 16, ..Default::default() };
+            let s = ModelSettings {
+                max_tokens: 16,
+                ..Default::default()
+            };
             chat_once(cfg, &[ChatMessage::new("user", "Hi")], &s).await?;
-            return Ok(ANTHROPIC_MODELS.iter().map(|m| format!("anthropic.{m}")).collect());
+            return Ok(ANTHROPIC_MODELS
+                .iter()
+                .map(|m| format!("anthropic.{m}"))
+                .collect());
         }
         EngineKind::Anthropic => {
-            let resp = messages_api_request(cfg, client_for(cfg, Some(Duration::from_secs(10)))?.get(url(cfg, "models")))
-                .send()
-                .await?;
+            let resp = messages_api_request(
+                cfg,
+                client_for(cfg, Some(Duration::from_secs(10)))?.get(url(cfg, "models")),
+            )
+            .send()
+            .await?;
             if !resp.status().is_success() {
-                return Err(Error::Engine(format!("{} answered {}", cfg.name, resp.status())));
+                return Err(Error::Engine(format!(
+                    "{} answered {}",
+                    cfg.name,
+                    resp.status()
+                )));
             }
             let v: Value = resp.json().await?;
             let ids: Vec<String> = v
                 .get("data")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
             return Ok(ids);
         }
         _ => {}
     }
-    let resp = auth(client_for(cfg, Some(Duration::from_secs(8)))?.get(url(cfg, "models")), cfg)
-        .send()
-        .await?;
+    let resp = auth(
+        client_for(cfg, Some(Duration::from_secs(8)))?.get(url(cfg, "models")),
+        cfg,
+    )
+    .send()
+    .await?;
     if !resp.status().is_success() {
-        return Err(Error::Engine(format!("{} answered {}", cfg.name, resp.status())));
+        return Err(Error::Engine(format!(
+            "{} answered {}",
+            cfg.name,
+            resp.status()
+        )));
     }
     let v: Value = resp.json().await?;
     let mut ids: Vec<String> = v
@@ -219,6 +319,7 @@ fn body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: boo
         return messages_body(cfg, msgs, s, stream);
     }
     let model = cfg.model_or_default(s);
+    let msgs = to_openai_messages(msgs);
     if cfg.kind == EngineKind::OpenAiCloud {
         // Hosted APIs reject the local-engine sampler extensions.
         return json!({
@@ -244,26 +345,33 @@ fn body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: boo
     })
 }
 
-/// Converts OpenAI-style messages to the Messages API shape: one top-level system
-/// prompt, strictly alternating user/assistant turns, starting and ending with the user.
-pub fn to_messages_api(msgs: &[ChatMessage]) -> (String, Vec<Value>) {
+/// Normalizes a prompt into the shape every chat template accepts: at most one system
+/// message, first; then strictly alternating user/assistant turns that start and end with
+/// the user. Strict local templates (Mistral, Gemma, Qwen 3.5+) raise an error on a system
+/// message mid-chat, on an assistant turn first, or on two user turns in a row.
+pub fn normalize_turns(msgs: &[ChatMessage]) -> (String, Vec<(String, String)>) {
     let mut system = String::new();
     let mut turns: Vec<(String, String)> = Vec::new();
     for (i, m) in msgs.iter().enumerate() {
-        match m.role.as_str() {
-            "system" if i == 0 => system = m.content.clone(),
-            role => {
-                // Later system notes (reminders, directions) ride along in the next user turn.
-                let (role, text) = if role == "system" { ("user", m.content.clone()) } else { (role, m.content.clone()) };
-                let role = if role == "assistant" { "assistant" } else { "user" };
-                match turns.last_mut() {
-                    Some((r, t)) if r == role => {
-                        t.push_str("\n\n");
-                        t.push_str(&text);
-                    }
-                    _ => turns.push((role.to_string(), text)),
-                }
+        if m.content.trim().is_empty() {
+            continue;
+        }
+        if m.role == "system" && i == 0 {
+            system = m.content.clone();
+            continue;
+        }
+        // Later system notes (reminders, directions) ride along in the next user turn.
+        let role = if m.role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        match turns.last_mut() {
+            Some((r, t)) if r == role => {
+                t.push_str("\n\n");
+                t.push_str(&m.content);
             }
+            _ => turns.push((role.to_string(), m.content.clone())),
         }
     }
     if turns.first().map(|(r, _)| r.as_str()) != Some("user") {
@@ -272,15 +380,43 @@ pub fn to_messages_api(msgs: &[ChatMessage]) -> (String, Vec<Value>) {
     if turns.last().map(|(r, _)| r.as_str()) == Some("assistant") {
         turns.push(("user".into(), "[Continue.]".into()));
     }
-    let out = turns
-        .into_iter()
-        .filter(|(_, t)| !t.trim().is_empty())
-        .map(|(r, t)| json!({ "role": r, "content": t }))
-        .collect();
-    (system, out)
+    (system, turns)
 }
 
-fn messages_body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: bool) -> Value {
+/// The OpenAI chat shape after [`normalize_turns`].
+pub fn to_openai_messages(msgs: &[ChatMessage]) -> Vec<Value> {
+    let (system, turns) = normalize_turns(msgs);
+    let mut out = Vec::with_capacity(turns.len() + 1);
+    if !system.trim().is_empty() {
+        out.push(json!({ "role": "system", "content": system }));
+    }
+    out.extend(
+        turns
+            .into_iter()
+            .map(|(r, t)| json!({ "role": r, "content": t })),
+    );
+    out
+}
+
+/// Converts OpenAI-style messages to the Messages API shape: one top-level system
+/// prompt, strictly alternating user/assistant turns, starting and ending with the user.
+pub fn to_messages_api(msgs: &[ChatMessage]) -> (String, Vec<Value>) {
+    let (system, turns) = normalize_turns(msgs);
+    (
+        system,
+        turns
+            .into_iter()
+            .map(|(r, t)| json!({ "role": r, "content": t }))
+            .collect(),
+    )
+}
+
+fn messages_body(
+    cfg: &EngineConfig,
+    msgs: &[ChatMessage],
+    s: &ModelSettings,
+    stream: bool,
+) -> Value {
     let (system, messages) = to_messages_api(msgs);
     // Current Claude models always think first; leave room for it on top of the reply.
     let mut body = json!({
@@ -311,19 +447,29 @@ where
     C: Fn() -> bool,
 {
     if cfg.kind.is_cloud() && cfg.api_key.trim().is_empty() {
-        return Err(Error::Engine(format!("{} needs an API key. Add it under Engines.", cfg.name)));
+        return Err(Error::Engine(format!(
+            "{} needs an API key. Add it under Engines.",
+            cfg.name
+        )));
     }
     let messages_api = cfg.kind.speaks_messages_api();
     let req = if messages_api {
         messages_api_request(cfg, client_for(cfg, None)?.post(cfg.messages_url()))
     } else {
-        auth(client_for(cfg, None)?.post(url(cfg, "chat/completions")), cfg)
+        auth(
+            client_for(cfg, None)?.post(url(cfg, "chat/completions")),
+            cfg,
+        )
     };
     let resp = req.json(&body(cfg, msgs, settings, true)).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(Error::Engine(format!("{} answered {status}: {}", cfg.name, text.trim())));
+        return Err(Error::Engine(format!(
+            "{} answered {status}: {}",
+            cfg.name,
+            text.trim()
+        )));
     }
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
@@ -337,20 +483,30 @@ where
         while let Some(nl) = buf.find('\n') {
             let line = buf[..nl].trim().to_string();
             buf.drain(..=nl);
-            let Some(data) = line.strip_prefix("data:") else { continue };
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
             let data = data.trim();
             if data == "[DONE]" {
                 return Ok(clean_reply(&full));
             }
-            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
             if messages_api {
                 match v.get("type").and_then(Value::as_str) {
                     Some("message_stop") => return Ok(clean_reply(&full)),
                     Some("error") => {
-                        let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("unknown error");
+                        let msg = v
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown error");
                         return Err(Error::Engine(format!("{}: {msg}", cfg.name)));
                     }
-                    Some("message_delta") if v.pointer("/delta/stop_reason").and_then(Value::as_str) == Some("refusal") => {
+                    Some("message_delta")
+                        if v.pointer("/delta/stop_reason").and_then(Value::as_str)
+                            == Some("refusal") =>
+                    {
                         return Err(Error::Engine(format!(
                             "{} declined to continue this conversation. Its usage rules are stricter than a local model's; try a local engine for this character.",
                             cfg.name
@@ -362,12 +518,16 @@ where
             let delta = if messages_api {
                 // Only visible text; thinking arrives as separate thinking deltas and is skipped.
                 if v.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
-                    v.pointer("/delta/text").and_then(Value::as_str).unwrap_or("")
+                    v.pointer("/delta/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
                 } else {
                     ""
                 }
             } else {
-                v.pointer("/choices/0/delta/content").and_then(Value::as_str).unwrap_or("")
+                v.pointer("/choices/0/delta/content")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
             };
             if delta.is_empty() {
                 continue;
@@ -389,9 +549,16 @@ where
 }
 
 /// One-shot completion for background jobs (suggestions, reflection).
-pub async fn chat_once(cfg: &EngineConfig, msgs: &[ChatMessage], settings: &ModelSettings) -> Result<String> {
+pub async fn chat_once(
+    cfg: &EngineConfig,
+    msgs: &[ChatMessage],
+    settings: &ModelSettings,
+) -> Result<String> {
     if cfg.kind.is_cloud() && cfg.api_key.trim().is_empty() {
-        return Err(Error::Engine(format!("{} needs an API key. Add it under Engines.", cfg.name)));
+        return Err(Error::Engine(format!(
+            "{} needs an API key. Add it under Engines.",
+            cfg.name
+        )));
     }
     let http = client_for(cfg, Some(Duration::from_secs(300)))?;
     let req = if cfg.kind.speaks_messages_api() {
@@ -403,12 +570,19 @@ pub async fn chat_once(cfg: &EngineConfig, msgs: &[ChatMessage], settings: &Mode
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(Error::Engine(format!("{} answered {status}: {}", cfg.name, text.trim())));
+        return Err(Error::Engine(format!(
+            "{} answered {status}: {}",
+            cfg.name,
+            text.trim()
+        )));
     }
     let v: Value = resp.json().await?;
     if cfg.kind.speaks_messages_api() {
         if v.get("stop_reason").and_then(Value::as_str) == Some("refusal") {
-            return Err(Error::Engine(format!("{} declined this request.", cfg.name)));
+            return Err(Error::Engine(format!(
+                "{} declined this request.",
+                cfg.name
+            )));
         }
         let text: String = v
             .get("content")
@@ -423,21 +597,27 @@ pub async fn chat_once(cfg: &EngineConfig, msgs: &[ChatMessage], settings: &Mode
             .unwrap_or_default();
         return Ok(clean_reply(&text));
     }
-    let text = v.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("");
+    let text = v
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     Ok(clean_reply(text))
 }
 
-/// Removes `<think>…</think>` reasoning and stray role prefixes from a reply.
+/// Removes `<think>…</think>` / `<thinking>…</thinking>` reasoning from a reply.
 pub fn clean_reply(text: &str) -> String {
     let mut out = text.to_string();
-    while let Some(start) = out.find("<think>") {
-        match out[start..].find("</think>") {
-            Some(end) => out.replace_range(start..start + end + "</think>".len(), ""),
-            None => out.truncate(start),
+    for (open, close) in [("<think>", "</think>"), ("<thinking>", "</thinking>")] {
+        while let Some(start) = out.find(open) {
+            match out[start..].find(close) {
+                Some(end) => out.replace_range(start..start + end + close.len(), ""),
+                None => out.truncate(start),
+            }
         }
-    }
-    if let Some(end) = out.find("</think>") {
-        out.replace_range(..end + "</think>".len(), "");
+        // Templates that open the block themselves leave only the closing tag.
+        if let Some(end) = out.find(close) {
+            out.replace_range(..end + close.len(), "");
+        }
     }
     out.trim().to_string()
 }
@@ -459,8 +639,41 @@ mod tests {
         let (system, turns) = to_messages_api(&msgs);
         assert_eq!(system, "You are Mia.");
         let roles: Vec<&str> = turns.iter().map(|t| t["role"].as_str().unwrap()).collect();
-        assert_eq!(roles, vec!["user", "assistant", "user", "assistant", "user"]);
-        assert!(turns[2]["content"].as_str().unwrap().contains("Stay in character"));
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "user", "assistant", "user"]
+        );
+        assert!(turns[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Stay in character"));
+    }
+
+    #[test]
+    fn local_turns_alternate() {
+        let m = |r: &str, c: &str| ChatMessage {
+            role: r.into(),
+            content: c.into(),
+        };
+        // Greeting first, a direction note, then the reminder before the last user message.
+        let msgs = vec![
+            m("system", "sys"),
+            m("assistant", "Hi!"),
+            m("user", "hey"),
+            m("system", "[Direction]"),
+            m("system", "reminder"),
+            m("user", "how are you"),
+        ];
+        let out = to_openai_messages(&msgs);
+        let roles: Vec<&str> = out.iter().map(|v| v["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        assert!(out[3]["content"].as_str().unwrap().ends_with("how are you"));
+    }
+
+    #[test]
+    fn strips_thinking_variants() {
+        assert_eq!(clean_reply("<thinking>plan</thinking>Hello"), "Hello");
+        assert_eq!(clean_reply("plan</think>Hello"), "Hello");
     }
 
     #[test]

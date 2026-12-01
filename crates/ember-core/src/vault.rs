@@ -39,9 +39,12 @@ pub fn new_salt() -> Vec<u8> {
 /// Argon2id, 64 MiB, 3 passes: slow enough to resist guessing, about half a second on a laptop.
 pub fn derive(passphrase: &str, salt: &[u8]) -> Result<VaultKey> {
     if passphrase.chars().count() < 4 {
-        return Err(Error::Invalid("Use a passphrase of at least 4 characters.".into()));
+        return Err(Error::Invalid(
+            "Use a passphrase of at least 4 characters.".into(),
+        ));
     }
-    let params = Params::new(64 * 1024, 3, 1, Some(32)).map_err(|e| Error::Invalid(e.to_string()))?;
+    let params =
+        Params::new(64 * 1024, 3, 1, Some(32)).map_err(|e| Error::Invalid(e.to_string()))?;
     let mut out = [0u8; 32];
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into(passphrase.as_bytes(), salt, &mut out)
@@ -56,14 +59,21 @@ pub fn is_sealed(s: &str) -> bool {
 pub fn seal(key: &VaultKey, plain: &str) -> String {
     let cipher = XChaCha20Poly1305::new((&key.0).into());
     let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
-    let ct = cipher.encrypt(&nonce, plain.as_bytes()).expect("encryption cannot fail");
+    let ct = cipher
+        .encrypt(&nonce, plain.as_bytes())
+        .expect("encryption cannot fail");
     let mut buf = nonce.to_vec();
     buf.extend(ct);
-    format!("{PREFIX}{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(buf))
+    format!(
+        "{PREFIX}{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(buf)
+    )
 }
 
 pub fn open(key: &VaultKey, sealed: &str) -> Result<String> {
-    let raw = sealed.strip_prefix(PREFIX).ok_or_else(|| Error::Invalid("not sealed".into()))?;
+    let raw = sealed
+        .strip_prefix(PREFIX)
+        .ok_or_else(|| Error::Invalid("not sealed".into()))?;
     let buf = base64::engine::general_purpose::STANDARD_NO_PAD
         .decode(raw)
         .map_err(|_| Error::Invalid("damaged vault data".into()))?;

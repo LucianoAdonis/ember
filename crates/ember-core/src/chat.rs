@@ -83,7 +83,10 @@ pub struct Message {
 
 impl Message {
     pub fn text(&self) -> &str {
-        self.variants.get(self.active).map(String::as_str).unwrap_or("")
+        self.variants
+            .get(self.active)
+            .map(String::as_str)
+            .unwrap_or("")
     }
 }
 
@@ -101,7 +104,13 @@ pub struct Memory {
     pub created_at: String,
 }
 
-pub const MEMORY_CATEGORIES: &[&str] = &["about you", "relationship", "events", "preferences", "promises"];
+pub const MEMORY_CATEGORIES: &[&str] = &[
+    "about you",
+    "relationship",
+    "events",
+    "preferences",
+    "promises",
+];
 
 /// A thumbs up or down on a character's reply, with an optional note.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

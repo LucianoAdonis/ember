@@ -669,7 +669,7 @@ function Training({ character: c, onChange }: { character: Character; onChange: 
       const jsonl = await api.exportTrainingData(c.id);
       const a = document.createElement("a");
       a.href = URL.createObjectURL(new Blob([jsonl], { type: "application/jsonl" }));
-      a.download = `${c.name.replace(/[^\w-]+/g, "_")}.train.jsonl`;
+      a.download = "train.jsonl";
       a.click();
     } catch (e) {
       setError(errorText(e));
@@ -723,7 +723,9 @@ function Training({ character: c, onChange }: { character: Character; onChange: 
       <p className="muted small">
         Export every liked reply with its conversation as a JSONL chat dataset. It works with LoRA training in mlx-lm on a Mac
         (<code>mlx_lm.lora --train --data &lt;folder&gt;</code>), Unsloth or Axolotl. Load the result in your engine and pick it
-        under Model. A few hundred liked replies make a noticeable difference.
+        under Model. A few hundred liked replies make a noticeable difference. Put <code>train.jsonl</code> in its own folder.
+        The file holds your conversations in readable text, even with the vault on, so keep it somewhere private and delete it
+        after training.
       </p>
       <button onClick={exportData}>Export training data</button>
     </>

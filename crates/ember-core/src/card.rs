@@ -65,51 +65,47 @@ fn png_card_json(bytes: &[u8]) -> Result<String> {
         }
         pos = data_end + 4;
     }
-    v3.or(v2).ok_or_else(|| Error::Invalid("This PNG has no character card inside.".into()))
+    v3.or(v2)
+        .ok_or_else(|| Error::Invalid("This PNG has no character card inside.".into()))
 }
 
 fn s(v: &Value, key: &str) -> String {
-    v.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string()
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
 }
 
-/// Finds an age stated in card text: "24-year-old", "24 years old", "age: 24".
+/// Finds the age card text states for its character: "24-year-old", "age: 24", "Mia, 24,".
+/// Kept for callers; see [`crate::adult`] for the rules.
 pub fn find_age(text: &str) -> Option<u32> {
-    let lower = text.to_lowercase();
-    let bytes = lower.as_bytes();
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            let n: u32 = match lower[start..i].parse() {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
-            let after = lower[i..].trim_start_matches([' ', '-']);
-            let before = lower[..start].trim_end_matches([' ', ':', '=']);
-            if after.starts_with("year") || after.starts_with("yo ") || after.starts_with("y/o")
-                || before.ends_with("age") || before.ends_with("aged")
-            {
-                found.push(n);
-            }
-        } else {
-            i += 1;
+    crate::adult::stated_age(text)
+}
+
+/// Every string in a card's data, so youth checks see fields Ember doesn't map.
+fn card_text(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => {
+            out.push_str(s);
+            out.push('\n');
         }
+        Value::Array(a) => a.iter().for_each(|x| card_text(x, out)),
+        Value::Object(o) => o
+            .iter()
+            .filter(|(k, _)| k.as_str() != "avatar")
+            .for_each(|(_, x)| card_text(x, out)),
+        _ => {}
     }
-    // Several ages may be mentioned (family members); the smallest decides refusal,
-    // the first one is taken as the character's own.
-    if found.iter().any(|n| *n < MIN_CHARACTER_AGE && *n > 0) {
-        return found.into_iter().find(|n| *n < MIN_CHARACTER_AGE);
-    }
-    found.into_iter().next()
 }
 
 pub fn import_value(v: &Value) -> Result<Imported> {
     // V2/V3 nest everything under `data`; V1 is flat.
-    let d = if v.get("spec").is_some() { v.get("data").unwrap_or(v) } else { v };
+    let d = if v.get("spec").is_some() {
+        v.get("data").unwrap_or(v)
+    } else {
+        v
+    };
     let name = s(d, "name");
     if name.is_empty() {
         return Err(Error::Invalid("The card has no name.".into()));
@@ -118,7 +114,10 @@ pub fn import_value(v: &Value) -> Result<Imported> {
     let personality = s(d, "personality");
     let scenario = s(d, "scenario");
 
-    let mut c = Character { name: name.clone(), ..Default::default() };
+    let mut c = Character {
+        name: name.clone(),
+        ..Default::default()
+    };
     c.backstory.history = description.clone();
     if !personality.is_empty() {
         c.personality.traits = vec![personality.clone()];
@@ -127,7 +126,11 @@ pub fn import_value(v: &Value) -> Result<Imported> {
     c.example_dialogues = s(d, "mes_example");
     let mut greetings = vec![s(d, "first_mes")];
     if let Some(alts) = d.get("alternate_greetings").and_then(Value::as_array) {
-        greetings.extend(alts.iter().filter_map(Value::as_str).map(|g| g.trim().to_string()));
+        greetings.extend(
+            alts.iter()
+                .filter_map(Value::as_str)
+                .map(|g| g.trim().to_string()),
+        );
     }
     c.greetings = greetings.into_iter().filter(|g| !g.is_empty()).collect();
     let instructions: Vec<String> = [s(d, "system_prompt"), s(d, "post_history_instructions")]
@@ -136,9 +139,19 @@ pub fn import_value(v: &Value) -> Result<Imported> {
         .collect();
     c.custom_instructions = instructions.join("\n\n");
     if let Some(tags) = d.get("tags").and_then(Value::as_array) {
-        c.tags = tags.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        c.tags = tags
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
     }
-    c.tagline = s(d, "creator_notes").lines().next().unwrap_or("").chars().take(140).collect();
+    c.tagline = s(d, "creator_notes")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(140)
+        .collect();
 
     // Ember's own extension round-trips the full sheet.
     if let Some(sheet) = d.pointer("/extensions/ember/character") {
@@ -146,23 +159,54 @@ pub fn import_value(v: &Value) -> Result<Imported> {
             c = full;
         }
     }
+    // An import is always a new character (re-importing an export must not overwrite the
+    // original), and explicit content is only ever switched on by the user.
+    c.id = String::new();
+    c.content.explicitness = Default::default();
 
-    let stated = if c.age >= MIN_CHARACTER_AGE && d.pointer("/extensions/ember").is_some() {
+    // Refuse a card that describes a minor anywhere: description, scenario, greetings,
+    // examples, instructions, lorebook, creator notes, or Ember's own sheet.
+    let mut raw = String::new();
+    card_text(d, &mut raw);
+    let refuse = |why: String| {
+        Error::Invalid(format!(
+            "This card describes a character under 18 ({why}). Ember only hosts adult characters."
+        ))
+    };
+    if let Some(why) = crate::adult::youth_reason(&raw) {
+        return Err(refuse(why));
+    }
+    let named = crate::adult::name_comma_age(&raw, &name);
+    if let Some(a) = named.filter(|a| *a > 0 && *a < MIN_CHARACTER_AGE) {
+        return Err(refuse(format!("\"{name}, {a}\"")));
+    }
+
+    let has_sheet_age = d
+        .pointer("/extensions/ember/character/age")
+        .and_then(Value::as_u64)
+        .is_some();
+    let stated = if has_sheet_age && c.age >= MIN_CHARACTER_AGE {
         Some(c.age)
     } else {
-        find_age(&format!("{description}\n{personality}"))
+        named
+            .or_else(|| find_age(&format!("{description}\n{personality}")))
+            .or_else(|| find_age(&raw))
     };
     match stated {
-        Some(age) if age < MIN_CHARACTER_AGE => Err(Error::Invalid(
-            "This card describes a character under 18. Ember only hosts adult characters.".into(),
-        )),
+        Some(age) if age < MIN_CHARACTER_AGE => Err(refuse(format!("age {age}"))),
         Some(age) => {
             c.age = age;
-            Ok(Imported { character: c, needs_age: false })
+            Ok(Imported {
+                character: c,
+                needs_age: false,
+            })
         }
         None => {
             c.age = 0;
-            Ok(Imported { character: c, needs_age: true })
+            Ok(Imported {
+                character: c,
+                needs_age: true,
+            })
         }
     }
 }
@@ -175,7 +219,12 @@ pub fn export_v2(c: &Character) -> Value {
         desc.push_str(&format!(", {}", c.occupation));
     }
     desc.push_str(".\n");
-    for v in [&c.appearance.body, &c.appearance.face, &c.appearance.hair, &c.appearance.style] {
+    for v in [
+        &c.appearance.body,
+        &c.appearance.face,
+        &c.appearance.hair,
+        &c.appearance.style,
+    ] {
         if !v.is_empty() {
             desc.push_str(v);
             desc.push('\n');
@@ -236,11 +285,31 @@ mod tests {
         assert!(import_value(&v).is_err());
         let v = json!({"name":"X","personality":"age: 15"});
         assert!(import_value(&v).is_err());
+        let v = json!({"name":"X","description":"A 22-year-old student.","scenario":"{{char}} is 15 years old."});
+        assert!(import_value(&v).is_err());
+        let v = json!({"name":"Mia","description":"Mia, 16, works at a cafe."});
+        assert!(import_value(&v).is_err());
+        let v = json!({"spec":"chara_card_v2","data":{"name":"X","description":"x","extensions":{"ember":{"character":{"name":"X","age":30,"backstory":{"history":"She is 15 years old."}}}}}});
+        assert!(import_value(&v).is_err());
+    }
+
+    #[test]
+    fn adult_cards_with_durations_import() {
+        let v = json!({"name":"Kai","description":"Kai is a 34-year-old bodyguard. He has protected the family for 10 years and keeps a 2-year-old golden retriever."});
+        let i = import_value(&v).unwrap();
+        assert_eq!(i.character.age, 34);
+        let v = json!({"name":"Rin","description":"Rin moved to the city 5 years ago."});
+        assert!(import_value(&v).unwrap().needs_age);
     }
 
     #[test]
     fn round_trip() {
-        let c = Character { name: "Mia".into(), age: 31, occupation: "nurse".into(), ..Default::default() };
+        let c = Character {
+            name: "Mia".into(),
+            age: 31,
+            occupation: "nurse".into(),
+            ..Default::default()
+        };
         let i = import_value(&export_v2(&c)).unwrap();
         assert_eq!(i.character.age, 31);
         assert_eq!(i.character.occupation, "nurse");
@@ -248,8 +317,9 @@ mod tests {
 
     #[test]
     fn png_text_chunk() {
-        let payload = base64::engine::general_purpose::STANDARD
-            .encode(r#"{"spec":"chara_card_v2","data":{"name":"Ivy","description":"a 40 year old chef"}}"#);
+        let payload = base64::engine::general_purpose::STANDARD.encode(
+            r#"{"spec":"chara_card_v2","data":{"name":"Ivy","description":"a 40 year old chef"}}"#,
+        );
         let mut png = PNG_SIG.to_vec();
         let mut data = b"chara\0".to_vec();
         data.extend(payload.as_bytes());

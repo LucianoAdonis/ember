@@ -20,7 +20,10 @@ pub fn run() {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let store = Store::open(&dir.join("ember.db"))?;
-            app.manage(AppState { store: Mutex::new(store), cancel: AtomicBool::new(false) });
+            app.manage(AppState {
+                store: Mutex::new(store),
+                cancel: AtomicBool::new(false),
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

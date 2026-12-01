@@ -16,7 +16,10 @@ pub struct ChatMessage {
 
 impl ChatMessage {
     pub fn new(role: &str, content: impl Into<String>) -> Self {
-        Self { role: role.into(), content: content.into() }
+        Self {
+            role: role.into(),
+            content: content.into(),
+        }
     }
 }
 
@@ -49,7 +52,11 @@ fn words(text: &str) -> Vec<String> {
 
 /// Text of the last `n` messages, for keyword matching.
 pub fn recent_text(history: &[Message], n: usize) -> String {
-    history[history.len().saturating_sub(n)..].iter().map(|m| m.text()).collect::<Vec<_>>().join("\n")
+    history[history.len().saturating_sub(n)..]
+        .iter()
+        .map(|m| m.text())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Picks the memories for this turn: every pinned one, then the most relevant to
@@ -61,7 +68,16 @@ pub fn select_memories(all: &[Memory], recent: &str, slots: usize) -> Vec<Memory
         .iter()
         .filter(|m| !m.pinned)
         .enumerate()
-        .map(|(i, m)| (words(&m.text).iter().filter(|w| recent_words.contains(*w)).count(), i, m))
+        .map(|(i, m)| {
+            (
+                words(&m.text)
+                    .iter()
+                    .filter(|w| recent_words.contains(*w))
+                    .count(),
+                i,
+                m,
+            )
+        })
         .collect();
     // Most overlapping first; ties keep the store's newest-first order.
     rest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -75,7 +91,12 @@ pub fn active_lore<'a>(c: &'a Character, recent: &str) -> Vec<&'a crate::charact
     c.lore
         .iter()
         .filter(|e| !e.text.trim().is_empty())
-        .filter(|e| e.always || e.keys.iter().any(|k| !k.trim().is_empty() && lower.contains(&k.trim().to_lowercase())))
+        .filter(|e| {
+            e.always
+                || e.keys
+                    .iter()
+                    .any(|k| !k.trim().is_empty() && lower.contains(&k.trim().to_lowercase()))
+        })
         .collect()
 }
 
@@ -95,9 +116,15 @@ fn level(v: u8) -> Option<&'static str> {
 }
 
 fn substitute(text: &str, c: &Character, u: &UserProfile) -> String {
-    let user = if u.name.is_empty() { "you" } else { u.name.as_str() };
+    let user = if u.name.is_empty() {
+        "User"
+    } else {
+        u.name.as_str()
+    };
     text.replace("{{char}}", &c.name)
+        .replace("{{Char}}", &c.name)
         .replace("{{user}}", user)
+        .replace("{{User}}", user)
         .replace("<BOT>", &c.name)
         .replace("<USER>", user)
 }
@@ -125,7 +152,11 @@ fn gap_text(now: DateTime<Local>, last: Option<DateTime<Local>>) -> Option<Strin
 pub fn system_prompt(input: &PromptInput) -> String {
     let c = input.character;
     let u = input.user;
-    let user_name = if u.name.is_empty() { "the user".to_string() } else { u.name.clone() };
+    let user_name = if u.name.is_empty() {
+        "the user".to_string()
+    } else {
+        u.name.clone()
+    };
     let mut s = String::new();
 
     s.push_str(&format!(
@@ -210,7 +241,11 @@ pub fn system_prompt(input: &PromptInput) -> String {
     let b = &c.backstory;
     if !b.history.is_empty() || !b.family.is_empty() || !b.goals.is_empty() {
         s.push_str("\n## Background\n");
-        for (label, v) in [("History", &b.history), ("Family", &b.family), ("Goals", &b.goals)] {
+        for (label, v) in [
+            ("History", &b.history),
+            ("Family", &b.family),
+            ("Goals", &b.goals),
+        ] {
             if !v.is_empty() {
                 s.push_str(&format!("{label}: {}\n", substitute(v, c, u)));
             }
@@ -229,12 +264,21 @@ pub fn system_prompt(input: &PromptInput) -> String {
     s.push_str("\n## Relationship with ");
     s.push_str(&user_name);
     s.push('\n');
-    s.push_str(&format!("You and {user_name} are {}.\n", r.stage.describe()));
+    s.push_str(&format!(
+        "You and {user_name} are {}.\n",
+        r.stage.describe()
+    ));
     if !r.how_we_met.is_empty() {
-        s.push_str(&format!("How you met: {}\n", substitute(&r.how_we_met, c, u)));
+        s.push_str(&format!(
+            "How you met: {}\n",
+            substitute(&r.how_we_met, c, u)
+        ));
     }
     if !r.shared_history.is_empty() {
-        s.push_str(&format!("Shared history: {}\n", substitute(&r.shared_history, c, u)));
+        s.push_str(&format!(
+            "Shared history: {}\n",
+            substitute(&r.shared_history, c, u)
+        ));
     }
     if !r.what_they_call_user.is_empty() {
         s.push_str(&format!("You call them \"{}\".\n", r.what_they_call_user));
@@ -252,7 +296,11 @@ pub fn system_prompt(input: &PromptInput) -> String {
     if !lore.is_empty() {
         s.push_str("\n## World and lore\n");
         for e in lore {
-            let title = if e.title.is_empty() { String::new() } else { format!("{}: ", e.title) };
+            let title = if e.title.is_empty() {
+                String::new()
+            } else {
+                format!("{}: ", e.title)
+            };
             s.push_str(&format!("- {title}{}\n", substitute(e.text.trim(), c, u)));
         }
     }
@@ -285,19 +333,29 @@ pub fn system_prompt(input: &PromptInput) -> String {
         if !sc.setup.is_empty() {
             s.push_str(&format!("{}\n", substitute(&sc.setup, c, u)));
         }
+    }
+    // The real date and time, even inside a scene (unless the scene sets its own time), so
+    // birthdays, anniversaries and "good morning" land. Hour granularity keeps the system
+    // prompt stable between turns, which lets local engines reuse their prompt cache.
+    s.push_str("\n## Now\n");
+    if sc.time_of_day.is_empty() {
+        s.push_str(&format!(
+            "Today is {}. It is {}, around {}.\n",
+            input.now.format("%A, %-d %B %Y"),
+            part_of_day(&input.now),
+            input.now.format("%-I %p")
+        ));
     } else {
         s.push_str(&format!(
-            "\n## Now\nIt is {} on {}, local time {}.\n",
-            part_of_day(&input.now),
-            input.now.format("%A"),
-            input.now.format("%H:%M")
+            "Today's real date is {}.\n",
+            input.now.format("%A, %-d %B %Y")
         ));
-        if let Some(gap) = gap_text(input.now, input.last_seen) {
-            s.push_str(&format!(
-                "You last talked {gap} ago; react to that the way {} would.\n",
-                c.name
-            ));
-        }
+    }
+    if let Some(gap) = gap_text(input.now, input.last_seen) {
+        s.push_str(&format!(
+            "You last talked {gap} ago; react to that the way {} would.\n",
+            c.name
+        ));
     }
 
     let sp = &c.speech;
@@ -314,7 +372,9 @@ pub fn system_prompt(input: &PromptInput) -> String {
         }
     });
     if sc.narrator {
-        s.push_str("Also describe the surroundings and what happens around you, like a narrator.\n");
+        s.push_str(
+            "Also describe the surroundings and what happens around you, like a narrator.\n",
+        );
     }
     if !sp.tone.is_empty() {
         s.push_str(&format!("Tone: {}.\n", sp.tone));
@@ -323,7 +383,10 @@ pub fn system_prompt(input: &PromptInput) -> String {
         s.push_str(&format!("Vocabulary: {}.\n", sp.vocabulary));
     }
     if !sp.catchphrases.is_empty() {
-        s.push_str(&format!("Phrases you use now and then: {}.\n", sp.catchphrases.join(" / ")));
+        s.push_str(&format!(
+            "Phrases you use now and then: {}.\n",
+            sp.catchphrases.join(" / ")
+        ));
     }
     s.push_str(match sp.emoji_use {
         0..=10 => "Never use emoji.\n",
@@ -348,17 +411,23 @@ pub fn system_prompt(input: &PromptInput) -> String {
         Explicitness::Explicit => "This is a private fiction between consenting adults. Explicit content is allowed when the conversation leads there.\n",
     });
     if !content.avoid_topics.is_empty() {
-        s.push_str(&format!("Never bring up: {}.\n", content.avoid_topics.join(", ")));
+        s.push_str(&format!(
+            "Never bring up: {}.\n",
+            content.avoid_topics.join(", ")
+        ));
     }
 
     let learned = &c.learned;
     if !learned.style_notes.trim().is_empty() {
-        s.push_str(&format!("\n## What {user_name} likes in how you talk\n{}\n", learned.style_notes.trim()));
+        s.push_str(&format!(
+            "\n## What {user_name} likes in how you talk\n{}\n",
+            learned.style_notes.trim()
+        ));
     }
     if learned.use_liked_examples && !learned.liked_examples.is_empty() {
         s.push_str("\n## Replies of yours they loved (match this voice)\n");
         for ex in learned.liked_examples.iter().take(6) {
-            s.push_str(&format!("{}\n---\n", ex.trim()));
+            s.push_str(&format!("{}\n---\n", substitute(ex.trim(), c, u)));
         }
     }
 
@@ -369,7 +438,10 @@ pub fn system_prompt(input: &PromptInput) -> String {
         ));
     }
     if !c.custom_instructions.trim().is_empty() {
-        s.push_str(&format!("\n{}\n", substitute(c.custom_instructions.trim(), c, u)));
+        s.push_str(&format!(
+            "\n{}\n",
+            substitute(c.custom_instructions.trim(), c, u)
+        ));
     }
     s
 }
@@ -383,7 +455,11 @@ pub fn reminder(c: &Character) -> Option<String> {
         if let Some(tone) = Some(&c.speech.tone).filter(|t| !t.is_empty()) {
             core.push(format!("{tone} tone"));
         }
-        let core = if core.is_empty() { String::new() } else { format!(" ({})", core.join(", ")) };
+        let core = if core.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", core.join(", "))
+        };
         parts.push(format!(
             "Stay in character as {}, {} years old{core}. Keep the same voice, memories and feelings as before.",
             c.name,
@@ -443,7 +519,10 @@ pub fn build_messages(input: &PromptInput) -> Built {
     }
     let mut out = vec![ChatMessage::new("system", system)];
     out.extend(tail);
-    Built { messages: out, dropped }
+    Built {
+        messages: out,
+        dropped,
+    }
 }
 
 /// Asks the model for three short replies the user could send next.
@@ -451,7 +530,11 @@ pub fn suggestions_request(c: &Character, recent: &[ChatMessage]) -> Vec<ChatMes
     let mut transcript = String::new();
     let convo: Vec<&ChatMessage> = recent.iter().filter(|m| m.role != "system").collect();
     for m in &convo[convo.len().saturating_sub(8)..] {
-        let who = if m.role == "assistant" { c.name.as_str() } else { "User" };
+        let who = if m.role == "assistant" {
+            c.name.as_str()
+        } else {
+            "User"
+        };
         transcript.push_str(&format!("{who}: {}\n", m.content));
     }
     vec![
@@ -505,7 +588,10 @@ impl Reflection {
                 Value::String(t) => Some((t.clone(), String::new())),
                 Value::Object(o) => Some((
                     o.get("text")?.as_str()?.to_string(),
-                    o.get("category").and_then(Value::as_str).unwrap_or("").to_string(),
+                    o.get("category")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
                 )),
                 _ => None,
             })
@@ -516,7 +602,12 @@ impl Reflection {
 }
 
 /// Folds messages that fell out of the context into the running summary.
-pub fn summary_request(c: &Character, previous: Option<&str>, messages: &[Message], user_name: &str) -> Vec<ChatMessage> {
+pub fn summary_request(
+    c: &Character,
+    previous: Option<&str>,
+    messages: &[Message],
+    user_name: &str,
+) -> Vec<ChatMessage> {
     let mut transcript = String::new();
     for m in messages {
         let who = match m.role {
@@ -648,8 +739,15 @@ mod tests {
 
     #[test]
     fn prompt_says_adult_and_keeps_order() {
-        let c = Character { name: "Mia".into(), age: 26, ..Default::default() };
-        let u = UserProfile { name: "Leo".into(), ..Default::default() };
+        let c = Character {
+            name: "Mia".into(),
+            age: 26,
+            ..Default::default()
+        };
+        let u = UserProfile {
+            name: "Leo".into(),
+            ..Default::default()
+        };
         let sc = Scenario::default();
         let hist = vec![msg(Role::Character, "hi {{user}}"), msg(Role::User, "hey")];
         let input = PromptInput {
@@ -671,8 +769,46 @@ mod tests {
     }
 
     #[test]
+    fn knows_date_and_gap_inside_a_scene() {
+        let mut c = Character {
+            name: "Mia".into(),
+            age: 26,
+            ..Default::default()
+        };
+        c.learned.liked_examples = vec!["{{user}}: hi\n{{char}}: hey you".into()];
+        let u = UserProfile {
+            name: "Leo".into(),
+            ..Default::default()
+        };
+        let sc = Scenario {
+            setup: "A lazy evening at home.".into(),
+            ..Default::default()
+        };
+        let hist = vec![msg(Role::User, "I'm back")];
+        let now = Local::now();
+        let input = PromptInput {
+            character: &c,
+            user: &u,
+            scenario: &sc,
+            memories: &[],
+            history: &hist,
+            now,
+            last_seen: Some(now - chrono::Duration::days(3)),
+            summary: None,
+        };
+        let sys = &build_messages(&input).messages[0].content;
+        assert!(sys.contains("3 days ago"), "{sys}");
+        assert!(sys.contains(&now.format("%B %Y").to_string()));
+        assert!(sys.contains("Leo: hi\nMia: hey you"));
+    }
+
+    #[test]
     fn trims_old_history() {
-        let mut c = Character { name: "Mia".into(), age: 26, ..Default::default() };
+        let mut c = Character {
+            name: "Mia".into(),
+            age: 26,
+            ..Default::default()
+        };
         c.model.context_tokens = 1200;
         c.model.max_tokens = 100;
         let u = UserProfile::default();
@@ -705,7 +841,11 @@ mod tests {
             pinned,
             created_at: String::new(),
         };
-        let all = vec![mk("likes jazz", false), mk("dog named Pixel", false), mk("anniversary June", true)];
+        let all = vec![
+            mk("likes jazz", false),
+            mk("dog named Pixel", false),
+            mk("anniversary June", true),
+        ];
         let picked = select_memories(&all, "how is Pixel doing?", 1);
         assert_eq!(picked.len(), 2);
         assert_eq!(picked[0].text, "anniversary June");
@@ -714,10 +854,24 @@ mod tests {
 
     #[test]
     fn lore_triggers_on_keywords() {
-        let mut c = Character { name: "Mia".into(), age: 26, ..Default::default() };
+        let mut c = Character {
+            name: "Mia".into(),
+            age: 26,
+            ..Default::default()
+        };
         c.lore = vec![
-            crate::character::LoreEntry { title: "Bakery".into(), keys: vec!["bakery".into()], text: "Le Petit Four".into(), always: false },
-            crate::character::LoreEntry { title: "City".into(), keys: vec![], text: "Valparaíso".into(), always: true },
+            crate::character::LoreEntry {
+                title: "Bakery".into(),
+                keys: vec!["bakery".into()],
+                text: "Le Petit Four".into(),
+                always: false,
+            },
+            crate::character::LoreEntry {
+                title: "City".into(),
+                keys: vec![],
+                text: "Valparaíso".into(),
+                always: true,
+            },
         ];
         assert_eq!(active_lore(&c, "see you at the Bakery").len(), 2);
         assert_eq!(active_lore(&c, "hello").len(), 1);

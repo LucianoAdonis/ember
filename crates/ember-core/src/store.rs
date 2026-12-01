@@ -114,14 +114,22 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
         conn.execute_batch(SCHEMA)?;
-        let vault_enabled: bool = conn.query_row("SELECT COUNT(*) FROM vault", [], |r| r.get::<_, i64>(0))? > 0;
-        Ok(Self { conn, key: None, vault_enabled })
+        let vault_enabled: bool =
+            conn.query_row("SELECT COUNT(*) FROM vault", [], |r| r.get::<_, i64>(0))? > 0;
+        Ok(Self {
+            conn,
+            key: None,
+            vault_enabled,
+        })
     }
 
     // ---- vault ----
 
     pub fn vault_status(&self) -> VaultStatus {
-        VaultStatus { enabled: self.vault_enabled, unlocked: !self.vault_enabled || self.key.is_some() }
+        VaultStatus {
+            enabled: self.vault_enabled,
+            unlocked: !self.vault_enabled || self.key.is_some(),
+        }
     }
 
     fn ensure_open(&self) -> Result<()> {
@@ -134,7 +142,11 @@ impl Store {
     pub fn unlock(&mut self, passphrase: &str) -> Result<()> {
         let (salt, check): (Vec<u8>, String) = self
             .conn
-            .query_row("SELECT salt, check_value FROM vault WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(
+                "SELECT salt, check_value FROM vault WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?
             .ok_or_else(|| Error::Invalid("The vault is not turned on.".into()))?;
         let key = vault::derive(passphrase, &salt)?;
@@ -159,12 +171,8 @@ impl Store {
         }
         let salt = vault::new_salt();
         let key = vault::derive(new_pass, &salt)?;
-        self.reseal(Some(key.clone()))?;
-        self.conn.execute(
-            "INSERT INTO vault(id, salt, check_value) VALUES (1, ?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET salt = excluded.salt, check_value = excluded.check_value",
-            params![salt, vault::check_value(&key)],
-        )?;
+        let check = vault::check_value(&key);
+        self.reseal(Some(key.clone()), Some((salt, check)))?;
         self.vault_enabled = true;
         self.key = Some(key);
         Ok(())
@@ -173,15 +181,20 @@ impl Store {
     /// Turns the vault off: everything is written back readable.
     pub fn disable_vault(&mut self, passphrase: &str) -> Result<()> {
         self.unlock(passphrase)?;
-        self.reseal(None)?;
-        self.conn.execute("DELETE FROM vault", [])?;
+        self.reseal(None, None)?;
         self.vault_enabled = false;
         self.key = None;
         Ok(())
     }
 
     /// Rewrites every private column with `new_key` (or readable when `None`), in one transaction.
-    fn reseal(&mut self, new_key: Option<VaultKey>) -> Result<()> {
+    /// The vault row (salt + check value) is written in the SAME transaction, so a crash
+    /// or error leaves either the old key and old data, or the new key and new data.
+    fn reseal(
+        &mut self,
+        new_key: Option<VaultKey>,
+        vault_row: Option<(Vec<u8>, String)>,
+    ) -> Result<()> {
         // (table, key column, private columns)
         const COLS: &[(&str, &str, &[&str])] = &[
             ("characters", "id", &["data"]),
@@ -208,7 +221,10 @@ impl Store {
                 let mut values = Vec::new();
                 for v in &row[1..] {
                     let plain = if vault::is_sealed(v) {
-                        let k = self.key.as_ref().ok_or_else(|| Error::Locked("The vault is locked.".into()))?;
+                        let k = self
+                            .key
+                            .as_ref()
+                            .ok_or_else(|| Error::Locked("The vault is locked.".into()))?;
                         vault::open(k, v)?
                     } else {
                         v.clone()
@@ -218,7 +234,11 @@ impl Store {
                         None => plain,
                     });
                 }
-                let sets: Vec<String> = cols.iter().enumerate().map(|(i, c)| format!("{c} = ?{}", i + 2)).collect();
+                let sets: Vec<String> = cols
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| format!("{c} = ?{}", i + 2))
+                    .collect();
                 let sql = format!("UPDATE {table} SET {} WHERE {idcol} = ?1", sets.join(", "));
                 let mut p: Vec<&dyn rusqlite::ToSql> = vec![&row[0]];
                 for v in &values {
@@ -227,9 +247,21 @@ impl Store {
                 tx.execute(&sql, p.as_slice())?;
             }
         }
+        match &vault_row {
+            Some((salt, check)) => tx.execute(
+                "INSERT INTO vault(id, salt, check_value) VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET salt = excluded.salt, check_value = excluded.check_value",
+                params![salt, check],
+            )?,
+            None => tx.execute("DELETE FROM vault", [])?,
+        };
         tx.commit()?;
         // Old readable copies can linger in free pages and the write-ahead log; scrub them.
-        self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        // Best effort: the data is already consistent, so a failure here (disk full) must not
+        // be reported as if the passphrase change failed.
+        let _ = self
+            .conn
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
 
@@ -244,7 +276,10 @@ impl Store {
         if !vault::is_sealed(&stored) {
             return Ok(stored);
         }
-        let k = self.key.as_ref().ok_or_else(|| Error::Locked("The vault is locked.".into()))?;
+        let k = self
+            .key
+            .as_ref()
+            .ok_or_else(|| Error::Locked("The vault is locked.".into()))?;
         vault::open(k, &stored)
     }
 
@@ -261,7 +296,9 @@ impl Store {
     pub fn get_setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let raw: Option<String> = self
             .conn
-            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
+                r.get(0)
+            })
             .optional()?;
         match raw {
             Some(r) => Ok(Some(self.unseal_json(r)?)),
@@ -287,7 +324,9 @@ impl Store {
 
     pub fn list_characters(&self) -> Result<Vec<Character>> {
         self.ensure_open()?;
-        let mut st = self.conn.prepare("SELECT data FROM characters ORDER BY updated_at DESC")?;
+        let mut st = self
+            .conn
+            .prepare("SELECT data FROM characters ORDER BY updated_at DESC")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for raw in rows {
@@ -300,7 +339,9 @@ impl Store {
         self.ensure_open()?;
         let raw: Option<String> = self
             .conn
-            .query_row("SELECT data FROM characters WHERE id = ?1", [id], |r| r.get(0))
+            .query_row("SELECT data FROM characters WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
             .optional()?;
         let raw = raw.ok_or_else(|| Error::NotFound(format!("character {id}")))?;
         self.unseal_json(raw)
@@ -325,7 +366,8 @@ impl Store {
     }
 
     pub fn delete_character(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM characters WHERE id = ?1", [id])?;
+        self.conn
+            .execute("DELETE FROM characters WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -346,7 +388,16 @@ impl Store {
     fn chat_rows(&self, sql: &str, arg: &str) -> Result<Vec<Chat>> {
         self.ensure_open()?;
         let mut st = self.conn.prepare(sql)?;
-        let rows = st.query_map([arg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
+        let rows = st.query_map([arg], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
         let mut out = Vec::new();
         for row in rows {
             out.push(self.chat_from_row(row?)?);
@@ -371,7 +422,12 @@ impl Store {
         .ok_or_else(|| Error::NotFound(format!("chat {id}")))
     }
 
-    pub fn create_chat(&self, character_id: &str, title: &str, scenario: &Scenario) -> Result<Chat> {
+    pub fn create_chat(
+        &self,
+        character_id: &str,
+        title: &str,
+        scenario: &Scenario,
+    ) -> Result<Chat> {
         self.ensure_open()?;
         let ts = now();
         let chat = Chat {
@@ -404,7 +460,10 @@ impl Store {
     }
 
     fn touch_chat(&self, id: &str) -> Result<()> {
-        self.conn.execute("UPDATE chats SET updated_at = ?2 WHERE id = ?1", params![id, now()])?;
+        self.conn.execute(
+            "UPDATE chats SET updated_at = ?2 WHERE id = ?1",
+            params![id, now()],
+        )?;
         Ok(())
     }
 
@@ -467,7 +526,9 @@ impl Store {
     pub fn message_position(&self, id: &str) -> Result<(String, usize)> {
         let chat_id: String = self
             .conn
-            .query_row("SELECT chat_id FROM messages WHERE id = ?1", [id], |r| r.get(0))
+            .query_row("SELECT chat_id FROM messages WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("message {id}")))?;
         let index = self
@@ -520,7 +581,8 @@ impl Store {
     }
 
     pub fn delete_message(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        self.conn
+            .execute("DELETE FROM messages WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -528,14 +590,27 @@ impl Store {
     pub fn rewind_to(&self, id: &str) -> Result<()> {
         let (chat_id, seq): (String, i64) = self
             .conn
-            .query_row("SELECT chat_id, seq FROM messages WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(
+                "SELECT chat_id, seq FROM messages WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("message {id}")))?;
-        self.conn.execute("DELETE FROM messages WHERE chat_id = ?1 AND seq >= ?2", params![chat_id, seq])?;
+        self.conn.execute(
+            "DELETE FROM messages WHERE chat_id = ?1 AND seq >= ?2",
+            params![chat_id, seq],
+        )?;
         // A summary that covered rewound messages is no longer true.
-        let remaining: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id = ?1", [&chat_id], |r| r.get(0))?;
-        self.conn.execute("DELETE FROM summaries WHERE chat_id = ?1 AND upto > ?2", params![chat_id, remaining])?;
+        let remaining: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE chat_id = ?1",
+            [&chat_id],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "DELETE FROM summaries WHERE chat_id = ?1 AND upto > ?2",
+            params![chat_id, remaining],
+        )?;
         Ok(())
     }
 
@@ -543,7 +618,11 @@ impl Store {
     pub fn branch_chat(&self, message_id: &str) -> Result<Chat> {
         let msg = self.get_message(message_id)?;
         let src = self.get_chat(&msg.chat_id)?;
-        let chat = self.create_chat(&src.character_id, &format!("{} (branch)", src.title), &src.scenario)?;
+        let chat = self.create_chat(
+            &src.character_id,
+            &format!("{} (branch)", src.title),
+            &src.scenario,
+        )?;
         for m in self.list_messages(&src.id)? {
             let mut copy = self.add_message(&chat.id, m.role, "")?;
             copy.variants = m.variants.clone();
@@ -558,10 +637,20 @@ impl Store {
 
     /// When the user last wrote to this character, across all chats.
     pub fn last_user_message_at(&self, character_id: &str) -> Result<Option<String>> {
+        self.last_user_message_before(character_id, None)
+    }
+
+    /// When the user last wrote to this character before `before` (an RFC 3339 time), so the
+    /// message being answered right now doesn't count as "last time".
+    pub fn last_user_message_before(
+        &self,
+        character_id: &str,
+        before: Option<&str>,
+    ) -> Result<Option<String>> {
         Ok(self.conn.query_row(
             "SELECT MAX(m.created_at) FROM messages m JOIN chats c ON c.id = m.chat_id
-             WHERE c.character_id = ?1 AND m.role = 'user'",
-            [character_id],
+             WHERE c.character_id = ?1 AND m.role = 'user' AND (?2 IS NULL OR m.created_at < ?2)",
+            params![character_id, before],
             |r| r.get::<_, Option<String>>(0),
         )?)
     }
@@ -572,7 +661,11 @@ impl Store {
     pub fn get_summary(&self, chat_id: &str) -> Result<Option<(usize, String)>> {
         let row: Option<(i64, String)> = self
             .conn
-            .query_row("SELECT upto, text FROM summaries WHERE chat_id = ?1", [chat_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(
+                "SELECT upto, text FROM summaries WHERE chat_id = ?1",
+                [chat_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
         match row {
             Some((upto, text)) => Ok(Some((upto.max(0) as usize, self.unseal(text)?))),
@@ -611,12 +704,25 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (id, character_id, text, category, pinned, created_at) = row?;
-            out.push(Memory { id, character_id, text: self.unseal(text)?, category, pinned: pinned != 0, created_at });
+            out.push(Memory {
+                id,
+                character_id,
+                text: self.unseal(text)?,
+                category,
+                pinned: pinned != 0,
+                created_at,
+            });
         }
         Ok(out)
     }
 
-    pub fn add_memory(&self, character_id: &str, text: &str, category: &str, pinned: bool) -> Result<Memory> {
+    pub fn add_memory(
+        &self,
+        character_id: &str,
+        text: &str,
+        category: &str,
+        pinned: bool,
+    ) -> Result<Memory> {
         self.ensure_open()?;
         let m = Memory {
             id: new_id(),
@@ -637,23 +743,37 @@ impl Store {
         self.ensure_open()?;
         self.conn.execute(
             "UPDATE memories SET text = ?2, category = ?3, pinned = ?4 WHERE id = ?1",
-            params![id, self.seal(text.trim()), category.trim().to_lowercase(), pinned as i64],
+            params![
+                id,
+                self.seal(text.trim()),
+                category.trim().to_lowercase(),
+                pinned as i64
+            ],
         )?;
         Ok(())
     }
 
     pub fn delete_memory(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM memories WHERE id = ?1", [id])?;
+        self.conn
+            .execute("DELETE FROM memories WHERE id = ?1", [id])?;
         Ok(())
     }
 
     // ---- feedback ----
 
     /// Rates a reply; rating again replaces the earlier rating. Rating 0 removes it.
-    pub fn rate_message(&self, character_id: &str, message_id: &str, rating: i8, note: &str, reply: &str) -> Result<()> {
+    pub fn rate_message(
+        &self,
+        character_id: &str,
+        message_id: &str,
+        rating: i8,
+        note: &str,
+        reply: &str,
+    ) -> Result<()> {
         self.ensure_open()?;
         if rating == 0 {
-            self.conn.execute("DELETE FROM feedback WHERE message_id = ?1", [message_id])?;
+            self.conn
+                .execute("DELETE FROM feedback WHERE message_id = ?1", [message_id])?;
             return Ok(());
         }
         self.conn.execute(
@@ -704,21 +824,33 @@ mod tests {
 
     fn mia(store: &Store) -> Character {
         store
-            .save_character(Character { name: "Mia".into(), age: 27, ..Default::default() })
+            .save_character(Character {
+                name: "Mia".into(),
+                age: 27,
+                ..Default::default()
+            })
             .unwrap()
     }
 
     #[test]
     fn refuses_minor() {
         let s = Store::in_memory().unwrap();
-        assert!(s.save_character(Character { name: "X".into(), age: 12, ..Default::default() }).is_err());
+        assert!(s
+            .save_character(Character {
+                name: "X".into(),
+                age: 12,
+                ..Default::default()
+            })
+            .is_err());
     }
 
     #[test]
     fn chat_flow() {
         let s = Store::in_memory().unwrap();
         let c = mia(&s);
-        let chat = s.create_chat(&c.id, "First date", &Scenario::default()).unwrap();
+        let chat = s
+            .create_chat(&c.id, "First date", &Scenario::default())
+            .unwrap();
         s.add_message(&chat.id, Role::User, "hi").unwrap();
         let reply = s.add_message(&chat.id, Role::Character, "hey you").unwrap();
         let reply = s.add_variant(&reply.id, "hello there").unwrap();
@@ -738,12 +870,15 @@ mod tests {
     fn memories_feedback_settings() {
         let s = Store::in_memory().unwrap();
         let c = mia(&s);
-        s.add_memory(&c.id, "User has a dog named Pixel", "about you", false).unwrap();
-        s.add_memory(&c.id, "Anniversary is June 3", "relationship", true).unwrap();
+        s.add_memory(&c.id, "User has a dog named Pixel", "about you", false)
+            .unwrap();
+        s.add_memory(&c.id, "Anniversary is June 3", "relationship", true)
+            .unwrap();
         let m = s.list_memories(&c.id).unwrap();
         assert!(m[0].pinned);
         s.rate_message(&c.id, "m1", 1, "", "great reply").unwrap();
-        s.rate_message(&c.id, "m1", -1, "too formal", "great reply").unwrap();
+        s.rate_message(&c.id, "m1", -1, "too formal", "great reply")
+            .unwrap();
         let f = s.list_feedback(&c.id).unwrap();
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].rating, -1);
@@ -761,39 +896,59 @@ mod tests {
         {
             let mut s = Store::open(&path).unwrap();
             let c = mia(&s);
-            let chat = s.create_chat(&c.id, "Secret date", &Scenario::default()).unwrap();
-            s.add_message(&chat.id, Role::User, "my secret is safe").unwrap();
+            let chat = s
+                .create_chat(&c.id, "Secret date", &Scenario::default())
+                .unwrap();
+            s.add_message(&chat.id, Role::User, "my secret is safe")
+                .unwrap();
             s.add_memory(&c.id, "loves rainy days", "", false).unwrap();
             s.set_setting("profile", &"Leo").unwrap();
             s.set_setting("app", &"visible").unwrap();
             s.set_passphrase(None, "hunter22").unwrap();
             // New writes are sealed too.
-            s.add_message(&chat.id, Role::Character, "written after").unwrap();
+            s.add_message(&chat.id, Role::Character, "written after")
+                .unwrap();
         }
         // Nothing private is readable in the file.
         let raw = std::fs::read(&path).unwrap();
         let wal = std::fs::read(dir.join("ember.db-wal")).unwrap_or_default();
-        for needle in ["my secret is safe", "Secret date", "loves rainy days", "Mia", "written after", "Leo"] {
+        for needle in [
+            "my secret is safe",
+            "Secret date",
+            "loves rainy days",
+            "Mia",
+            "written after",
+            "Leo",
+        ] {
             let hit = |b: &[u8]| b.windows(needle.len()).any(|w| w == needle.as_bytes());
             assert!(!hit(&raw) && !hit(&wal), "found {needle} in plain text");
         }
         let mut s = Store::open(&path).unwrap();
         assert!(!s.vault_status().unlocked);
         assert!(s.list_characters().is_err());
-        assert_eq!(s.get_setting::<String>("app").unwrap().as_deref(), Some("visible"));
+        assert_eq!(
+            s.get_setting::<String>("app").unwrap().as_deref(),
+            Some("visible")
+        );
         assert!(s.unlock("wrong pass").is_err());
         s.unlock("hunter22").unwrap();
         let c = &s.list_characters().unwrap()[0];
         let chat = &s.list_chats(&c.id).unwrap()[0];
         assert_eq!(chat.title, "Secret date");
-        assert_eq!(s.list_messages(&chat.id).unwrap()[1].text(), "written after");
+        assert_eq!(
+            s.list_messages(&chat.id).unwrap()[1].text(),
+            "written after"
+        );
         s.set_passphrase(Some("hunter22"), "new pass").unwrap();
         s.lock();
         assert!(s.unlock("hunter22").is_err());
         s.unlock("new pass").unwrap();
         s.disable_vault("new pass").unwrap();
         let s2 = Store::open(&path).unwrap();
-        assert_eq!(s2.get_setting::<String>("profile").unwrap().as_deref(), Some("Leo"));
+        assert_eq!(
+            s2.get_setting::<String>("profile").unwrap().as_deref(),
+            Some("Leo")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

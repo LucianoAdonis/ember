@@ -1,12 +1,14 @@
 //! Ember core: characters, prompt assembly, local engine clients and storage.
 //! Kept free of Tauri so it can be tested on its own.
 
+pub mod adult;
 pub mod card;
 pub mod character;
 pub mod chat;
 pub mod engine;
 pub mod error;
 pub mod prompt;
+pub mod sheet;
 pub mod store;
 pub mod vault;
 
