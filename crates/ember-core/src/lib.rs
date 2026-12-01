@@ -8,6 +8,7 @@ pub mod engine;
 pub mod error;
 pub mod prompt;
 pub mod store;
+pub mod vault;
 
 pub use character::Character;
 pub use error::{Error, Result};

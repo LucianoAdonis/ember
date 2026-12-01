@@ -4,6 +4,8 @@ use thiserror::Error;
 pub enum Error {
     #[error("{0}")]
     Invalid(String),
+    #[error("{0}")]
+    Locked(String),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("database error: {0}")]

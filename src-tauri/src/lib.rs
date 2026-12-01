@@ -24,6 +24,21 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::vault_status,
+            commands::vault_unlock,
+            commands::vault_lock,
+            commands::vault_set_passphrase,
+            commands::vault_disable,
+            commands::cloud_presets,
+            commands::save_character_defaults,
+            commands::generate_character,
+            commands::refine_character,
+            commands::rate_message,
+            commands::list_feedback,
+            commands::learn_style,
+            commands::export_training_data,
+            commands::get_summary,
+            commands::set_summary,
             commands::get_settings,
             commands::save_settings,
             commands::get_profile,

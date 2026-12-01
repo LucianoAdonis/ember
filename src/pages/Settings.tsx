@@ -1,9 +1,19 @@
 import { useEffect, useState } from "react";
 import { Area, Select, Slider, Text } from "../components/Fields";
 import { api, errorText } from "../lib/api";
-import type { AppSettings, UserProfile } from "../lib/types";
+import type { AppSettings, UserProfile, VaultStatus } from "../lib/types";
 
-export default function Settings({ settings, onSettings }: { settings: AppSettings; onSettings: (s: AppSettings) => void }) {
+export default function Settings({
+  settings,
+  onSettings,
+  vault,
+  onVault,
+}: {
+  settings: AppSettings;
+  onSettings: (s: AppSettings) => void;
+  vault: VaultStatus;
+  onVault: () => void;
+}) {
   const [s, setS] = useState(settings);
   const [p, setP] = useState<UserProfile | null>(null);
   const [saved, setSaved] = useState("");
@@ -73,6 +83,23 @@ export default function Settings({ settings, onSettings }: { settings: AppSettin
         Suggest three replies after each message
       </label>
 
+      <Vault vault={vault} onVault={onVault} />
+
+      <h3 className="section">Defaults for new companions</h3>
+      <p className="muted small">
+        Open any character in the studio and press "Use as defaults" to make its sliders, voice, content and model settings the
+        starting point for every new companion.
+      </p>
+      <button
+        onClick={async () => {
+          await api.saveCharacterDefaults(null);
+          setSaved("Defaults reset");
+          setTimeout(() => setSaved(""), 1500);
+        }}
+      >
+        Reset to Ember's defaults
+      </button>
+
       <h3 className="section">Look</h3>
       <Select
         label="Theme"
@@ -84,5 +111,78 @@ export default function Settings({ settings, onSettings }: { settings: AppSettin
         ]}
       />
     </div>
+  );
+}
+
+function Vault({ vault, onVault }: { vault: VaultStatus; onVault: () => void }) {
+  const [current, setCurrent] = useState("");
+  const [pass, setPass] = useState("");
+  const [again, setAgain] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState("");
+  const [error, setError] = useState("");
+
+  async function run(f: () => Promise<void>, done: string) {
+    setBusy(true);
+    setError("");
+    setMsg("");
+    try {
+      await f();
+      setMsg(done);
+      setCurrent("");
+      setPass("");
+      setAgain("");
+      onVault();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const mismatch = pass && again && pass !== again;
+  return (
+    <>
+      <h3 className="section">Vault</h3>
+      <p className="muted small">
+        {vault.enabled
+          ? "On. Characters, chats, memories, your profile and engine keys are encrypted with your passphrase (Argon2id + XChaCha20-Poly1305). Ember asks for it every time it opens."
+          : "Lock everything behind a passphrase. Characters, chats, memories, your profile and engine keys are encrypted on disk and can't be read without it."}
+      </p>
+      {vault.enabled && (
+        <label className="field">
+          <span className="field-label">Current passphrase</span>
+          <input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} />
+        </label>
+      )}
+      <div className="two">
+        <label className="field">
+          <span className="field-label">{vault.enabled ? "New passphrase" : "Passphrase"}</span>
+          <input type="password" value={pass} onChange={(e) => setPass(e.target.value)} />
+        </label>
+        <label className="field">
+          <span className="field-label">Repeat it</span>
+          <input type="password" value={again} onChange={(e) => setAgain(e.target.value)} />
+          {mismatch && <span className="hint">They don't match.</span>}
+        </label>
+      </div>
+      <p className="muted small">There is no recovery: if you forget the passphrase, the data is gone.</p>
+      <div className="row">
+        <button
+          className="primary"
+          disabled={busy || !pass || pass !== again || (vault.enabled && !current)}
+          onClick={() => run(() => api.vaultSetPassphrase(vault.enabled ? current : null, pass), vault.enabled ? "Passphrase changed." : "Vault is on.")}
+        >
+          {busy ? "Working…" : vault.enabled ? "Change passphrase" : "Turn on vault"}
+        </button>
+        {vault.enabled && (
+          <button className="danger" disabled={busy || !current} onClick={() => run(() => api.vaultDisable(current), "Vault is off.")}>
+            Turn off vault
+          </button>
+        )}
+      </div>
+      {msg && <div className="ok small">{msg}</div>}
+      {error && <div className="error small">{error}</div>}
+    </>
   );
 }

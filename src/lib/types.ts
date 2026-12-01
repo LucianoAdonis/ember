@@ -10,7 +10,18 @@ export type RelationshipStage =
   | "married";
 export type Explicitness = "clean" | "suggestive" | "explicit";
 export type Role = "user" | "character" | "narrator" | "direction";
-export type EngineKind = "lmStudio" | "ollama" | "llamaCpp" | "koboldCpp" | "mlx" | "custom";
+export type EngineKind =
+  | "lmStudio"
+  | "ollama"
+  | "llamaCpp"
+  | "koboldCpp"
+  | "mlx"
+  | "custom"
+  | "anthropic"
+  | "bedrock"
+  | "openAiCloud";
+
+export const CLOUD_KINDS: EngineKind[] = ["anthropic", "bedrock", "openAiCloud"];
 
 export interface Appearance {
   body: string;
@@ -35,9 +46,44 @@ export interface Personality {
   neediness: number;
   curiosity: number;
   verbosity: number;
+  humor: number;
+  intellect: number;
+  energy: number;
+  dominance: number;
+  romanticism: number;
+  patience: number;
+  custom: CustomSlider[];
   traits: string[];
   likes: string[];
   dislikes: string[];
+}
+
+export interface CustomSlider {
+  name: string;
+  low: string;
+  high: string;
+  value: number;
+}
+
+export interface Consistency {
+  reminder: string;
+  autoReminder: boolean;
+  memorySlots: number;
+  summaries: boolean;
+  recallWindow: number;
+}
+
+export interface Learned {
+  styleNotes: string;
+  likedExamples: string[];
+  useLikedExamples: boolean;
+}
+
+export interface LoreEntry {
+  title: string;
+  keys: string[];
+  text: string;
+  always: boolean;
 }
 
 export interface Speech {
@@ -90,6 +136,8 @@ export interface Character {
   pronouns: string;
   occupation: string;
   location: string;
+  species: string;
+  world: string;
   avatar: string | null;
   tagline: string;
   appearance: Appearance;
@@ -99,6 +147,9 @@ export interface Character {
   relationship: Relationship;
   content: ContentDial;
   model: ModelSettings;
+  consistency: Consistency;
+  learned: Learned;
+  lore: LoreEntry[];
   greetings: string[];
   exampleDialogues: string;
   defaultScenario: string;
@@ -140,8 +191,26 @@ export interface Memory {
   id: string;
   characterId: string;
   text: string;
+  category: string;
   pinned: boolean;
   createdAt: string;
+}
+
+export const MEMORY_CATEGORIES = ["about you", "relationship", "events", "preferences", "promises"];
+
+export interface Feedback {
+  id: string;
+  characterId: string;
+  messageId: string;
+  rating: number;
+  note: string;
+  reply: string;
+  createdAt: string;
+}
+
+export interface VaultStatus {
+  enabled: boolean;
+  unlocked: boolean;
 }
 
 export interface UserProfile {
@@ -157,6 +226,7 @@ export interface EngineConfig {
   baseUrl: string;
   apiKey: string;
   defaultModel: string;
+  region: string;
 }
 
 export interface AppSettings {

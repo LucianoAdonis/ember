@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { api, inTauri } from "./lib/api";
-import type { AppSettings, Character } from "./lib/types";
+import type { AppSettings, Character, VaultStatus } from "./lib/types";
 import Characters from "./pages/Characters";
 import Studio from "./pages/Studio";
 import ChatPage from "./pages/Chat";
 import Engines from "./pages/Engines";
 import Settings from "./pages/Settings";
 import AgeGate from "./components/AgeGate";
+import Unlock from "./components/Unlock";
 
 export type View =
   | { page: "characters" }
@@ -18,16 +19,19 @@ export type View =
 export default function App() {
   const [view, setView] = useState<View>({ page: "characters" });
   const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [vault, setVault] = useState<VaultStatus | null>(null);
 
+  const refreshVault = () => api.vaultStatus().then(setVault);
   useEffect(() => {
     api.getSettings().then(setSettings);
+    refreshVault();
   }, []);
 
   useEffect(() => {
     if (settings) document.documentElement.dataset.theme = settings.theme;
   }, [settings]);
 
-  if (!settings) return null;
+  if (!settings || !vault) return null;
 
   if (!settings.adultConfirmed) {
     return (
@@ -36,6 +40,17 @@ export default function App() {
           const next = { ...settings, adultConfirmed: true };
           await api.saveSettings(next);
           setSettings(next);
+        }}
+      />
+    );
+  }
+
+  if (!vault.unlocked) {
+    return (
+      <Unlock
+        onUnlocked={() => {
+          refreshVault();
+          setView({ page: "characters" });
         }}
       />
     );
@@ -62,7 +77,18 @@ export default function App() {
         {nav("characters", "Characters")}
         {nav("engines", "Engines")}
         {nav("settings", "Settings")}
-        <div className="sidebar-foot">{inTauri ? "Local only · nothing leaves this computer" : "Browser preview (demo data)"}</div>
+        {vault.enabled && (
+          <button
+            className="nav-item lock"
+            onClick={async () => {
+              await api.vaultLock();
+              refreshVault();
+            }}
+          >
+            🔒 Lock vault
+          </button>
+        )}
+        <div className="sidebar-foot">{inTauri ? "Stays on this computer unless you pick a cloud engine" : "Browser preview (demo data)"}</div>
       </aside>
       <main className="main">
         {view.page === "characters" && <Characters go={setView} />}
@@ -77,7 +103,9 @@ export default function App() {
           />
         )}
         {view.page === "engines" && <Engines settings={settings} onSettings={setSettings} />}
-        {view.page === "settings" && <Settings settings={settings} onSettings={setSettings} />}
+        {view.page === "settings" && (
+          <Settings settings={settings} onSettings={setSettings} vault={vault} onVault={refreshVault} />
+        )}
       </main>
     </div>
   );

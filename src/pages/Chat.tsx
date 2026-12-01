@@ -3,8 +3,9 @@ import ReactMarkdown from "react-markdown";
 import type { View } from "../App";
 import Avatar from "../components/Avatar";
 import ScenarioPicker from "../components/ScenarioPicker";
+import MemoryPanel from "../components/MemoryPanel";
 import { api, errorText, onCharacterUpdated } from "../lib/api";
-import type { AppSettings, Character, Chat, Memory, Message, Role, Scenario } from "../lib/types";
+import type { AppSettings, Character, Chat, Message, Role, Scenario } from "../lib/types";
 
 type Mode = "user" | "direction" | "narrator";
 const MODE_LABEL: Record<Mode, string> = { user: "Say", direction: "Direct", narrator: "Narrate" };
@@ -36,7 +37,9 @@ export default function ChatPage({
   const [chats, setChats] = useState<Chat[]>([]);
   const [chatId, setChatId] = useState<string | undefined>(initialChat);
   const [messages, setMessages] = useState<Message[]>([]);
-  const [memories, setMemories] = useState<Memory[]>([]);
+  const [memoryTick, setMemoryTick] = useState(0);
+  const [ratings, setRatings] = useState<Record<string, number>>({});
+  const [noting, setNoting] = useState<{ id: string; text: string } | null>(null);
   const [input, setInput] = useState("");
   const [mode, setMode] = useState<Mode>("user");
   const [busy, setBusy] = useState(false);
@@ -47,7 +50,6 @@ export default function ChatPage({
   const [error, setError] = useState("");
   const [picking, setPicking] = useState(false);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
-  const [newMemory, setNewMemory] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -55,7 +57,11 @@ export default function ChatPage({
 
   const loadCharacter = useCallback(() => {
     api.getCharacter(characterId).then(setCharacter);
-    api.listMemories(characterId).then(setMemories);
+    setMemoryTick((t) => t + 1);
+    api
+      .listFeedback(characterId)
+      .then((f) => setRatings(Object.fromEntries(f.map((x) => [x.messageId, x.rating]))))
+      .catch(() => {});
   }, [characterId]);
 
   useEffect(() => {
@@ -228,12 +234,15 @@ export default function ChatPage({
     if (!rest.length) setPicking(true);
   }
 
-  async function addMemory() {
-    const t = newMemory.trim();
-    if (!t) return;
-    await api.addMemory(characterId, t, true);
-    setNewMemory("");
-    setMemories(await api.listMemories(characterId));
+  async function rate(m: Message, rating: number, note = "") {
+    const next = ratings[m.id] === rating && !note ? 0 : rating;
+    try {
+      setCharacter(await api.rateMessage(m.id, next, note));
+      setRatings({ ...ratings, [m.id]: next });
+      setNoting(null);
+    } catch (e) {
+      setError(errorText(e));
+    }
   }
 
   if (!character) return <div className="page" />;
@@ -322,9 +331,44 @@ export default function ChatPage({
                           Regenerate
                         </button>
                       )}
+                      {isChar && (
+                        <>
+                          <button
+                            className={ratings[m.id] === 1 ? "rated" : ""}
+                            title="More like this"
+                            onClick={() => rate(m, 1)}
+                          >
+                            👍
+                          </button>
+                          <button
+                            className={ratings[m.id] === -1 ? "rated" : ""}
+                            title="Less like this (add a note)"
+                            onClick={() => (ratings[m.id] === -1 ? rate(m, -1) : setNoting({ id: m.id, text: "" }))}
+                          >
+                            👎
+                          </button>
+                        </>
+                      )}
                       <button onClick={() => setEditing({ id: m.id, text })}>Edit</button>
                       <button onClick={() => branch(m)}>Branch</button>
                       <button onClick={() => rewind(m)}>Rewind</button>
+                    </div>
+                  )}
+                  {noting?.id === m.id && (
+                    <div className="note-row">
+                      <input
+                        autoFocus
+                        placeholder="What was off? e.g. too formal, too long, out of character (optional)"
+                        value={noting.text}
+                        onChange={(e) => setNoting({ ...noting, text: e.target.value })}
+                        onKeyDown={(e) => e.key === "Enter" && rate(m, -1, noting.text)}
+                      />
+                      <button className="small" onClick={() => rate(m, -1, noting.text)}>
+                        Save
+                      </button>
+                      <button className="ghost small" onClick={() => setNoting(null)}>
+                        Cancel
+                      </button>
                     </div>
                   )}
                 </div>
@@ -413,38 +457,8 @@ export default function ChatPage({
         </div>
         <div className="muted small">{cap(character.relationship.stage)}</div>
 
-        <h3>Memories</h3>
-        <p className="muted small">What {character.name} remembers about you. Added automatically as you talk; pinned ones always stay.</p>
-        <div className="memories">
-          {memories.map((m) => (
-            <div key={m.id} className="memory">
-              <button
-                className={`pin ${m.pinned ? "on" : ""}`}
-                title={m.pinned ? "Unpin" : "Pin"}
-                onClick={async () => {
-                  await api.updateMemory(m.id, m.text, !m.pinned);
-                  setMemories(await api.listMemories(characterId));
-                }}
-              >
-                ●
-              </button>
-              <span>{m.text}</span>
-              <button
-                className="ghost x"
-                aria-label="Forget"
-                onClick={async () => {
-                  await api.deleteMemory(m.id);
-                  setMemories(memories.filter((x) => x.id !== m.id));
-                }}
-              >
-                ×
-              </button>
-            </div>
-          ))}
-        </div>
-        <div className="row">
-          <input value={newMemory} placeholder="Add a memory" onChange={(e) => setNewMemory(e.target.value)} onKeyDown={(e) => e.key === "Enter" && addMemory()} />
-        </div>
+        <StoryPanel chatId={chatId} refreshKey={messages.length} />
+        <MemoryPanel characterId={characterId} name={character.name.split(" ")[0]} refreshKey={memoryTick} />
       </aside>
 
       {picking && (
@@ -470,6 +484,38 @@ function Meter({ label, value }: { label: string; value: number }) {
       <div className="meter-track">
         <div className="meter-fill" style={{ width: `${value}%` }} />
       </div>
+    </div>
+  );
+}
+
+/** The rolling summary of a long chat, readable and editable. */
+function StoryPanel({ chatId, refreshKey }: { chatId?: string; refreshKey: number }) {
+  const [text, setText] = useState<string | null>(null);
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState("");
+  useEffect(() => {
+    if (chatId) api.getSummary(chatId).then(setText).catch(() => setText(null));
+  }, [chatId, refreshKey]);
+  if (!chatId || !text) return null;
+  return (
+    <div className="story">
+      <button className="ghost story-head" onClick={() => (setOpen(!open), setDraft(text))}>
+        {open ? "▾" : "▸"} Story so far
+      </button>
+      {open && (
+        <>
+          <textarea rows={8} value={draft} onChange={(e) => setDraft(e.target.value)} />
+          <button
+            className="small"
+            onClick={async () => {
+              await api.setSummary(chatId, draft);
+              setText(draft);
+            }}
+          >
+            Save summary
+          </button>
+        </>
+      )}
     </div>
   );
 }

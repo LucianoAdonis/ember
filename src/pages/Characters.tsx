@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { View } from "../App";
 import Avatar from "../components/Avatar";
+import CreateWithAI from "../components/CreateWithAI";
 import { api, errorText } from "../lib/api";
 import type { Character } from "../lib/types";
 
@@ -22,6 +23,7 @@ function readFile(file: File): Promise<{ bytes: number[]; dataUrl: string | null
 export default function Characters({ go }: { go: (v: View) => void }) {
   const [list, setList] = useState<Character[] | null>(null);
   const [error, setError] = useState("");
+  const [creating, setCreating] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = () => api.listCharacters().then(setList).catch((e) => setError(errorText(e)));
@@ -50,8 +52,9 @@ export default function Characters({ go }: { go: (v: View) => void }) {
         </div>
         <div className="row">
           <button onClick={() => fileRef.current?.click()}>Import card</button>
-          <button className="primary" onClick={() => go({ page: "studio" })}>
-            New character
+          <button onClick={() => go({ page: "studio" })}>New from scratch</button>
+          <button className="primary" onClick={() => setCreating(true)}>
+            ✦ Create with AI
           </button>
           <input
             ref={fileRef}
@@ -67,11 +70,21 @@ export default function Characters({ go }: { go: (v: View) => void }) {
         </div>
       </header>
       {error && <div className="error">{error}</div>}
+      {creating && (
+        <CreateWithAI
+          onCancel={() => setCreating(false)}
+          onDone={(c) => {
+            setCreating(false);
+            go({ page: "studio", draft: c });
+          }}
+        />
+      )}
       {list && list.length === 0 && (
         <div className="empty">
           <p>No characters yet.</p>
           <p className="muted">
-            Create one from scratch, or import a Character Card (PNG or JSON) from SillyTavern, chub and similar sites.
+            Describe someone and let AI write the whole character, build one from scratch, or import a Character Card (PNG or JSON)
+            from SillyTavern, chub and similar sites.
           </p>
         </div>
       )}

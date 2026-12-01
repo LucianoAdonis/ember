@@ -3,7 +3,8 @@ use std::sync::atomic::Ordering;
 use chrono::{DateTime, Local};
 use ember_core::card::{self, Imported};
 use ember_core::character::Character;
-use ember_core::chat::{Chat, Memory, Message, Role, Scenario, UserProfile};
+use ember_core::chat::{Chat, Feedback, Memory, Message, Role, Scenario, UserProfile};
+use ember_core::store::VaultStatus;
 use ember_core::engine::{self, EngineConfig};
 use ember_core::prompt::{self, ChatMessage, PromptInput, Reflection};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,34 @@ pub enum StreamEvent {
     Error { message: String },
 }
 
+// ---- vault ----
+
+#[tauri::command]
+pub fn vault_status(state: State<AppState>) -> VaultStatus {
+    state.store.lock().unwrap().vault_status()
+}
+
+#[tauri::command]
+pub async fn vault_unlock(state: State<'_, AppState>, passphrase: String) -> CmdResult<()> {
+    // Async so the key derivation (about half a second) runs off the UI thread.
+    state.store.lock().unwrap().unlock(&passphrase).map_err(err)
+}
+
+#[tauri::command]
+pub fn vault_lock(state: State<AppState>) {
+    state.store.lock().unwrap().lock();
+}
+
+#[tauri::command]
+pub async fn vault_set_passphrase(state: State<'_, AppState>, current: Option<String>, passphrase: String) -> CmdResult<()> {
+    state.store.lock().unwrap().set_passphrase(current.as_deref(), &passphrase).map_err(err)
+}
+
+#[tauri::command]
+pub async fn vault_disable(state: State<'_, AppState>, passphrase: String) -> CmdResult<()> {
+    state.store.lock().unwrap().disable_vault(&passphrase).map_err(err)
+}
+
 // ---- settings ----
 
 fn settings(state: &AppState) -> AppSettings {
@@ -108,6 +137,11 @@ pub fn engine_presets() -> Vec<EngineConfig> {
 }
 
 #[tauri::command]
+pub fn cloud_presets() -> Vec<EngineConfig> {
+    engine::cloud_presets()
+}
+
+#[tauri::command]
 pub fn save_engines(state: State<AppState>, value: Vec<EngineConfig>) -> CmdResult<()> {
     state.store.lock().unwrap().set_setting("engines", &value).map_err(err)
 }
@@ -139,9 +173,82 @@ pub fn get_character(state: State<AppState>, id: String) -> CmdResult<Character>
     state.store.lock().unwrap().get_character(&id).map_err(err)
 }
 
+/// A blank character built from the user's saved defaults, if any.
 #[tauri::command]
-pub fn new_character() -> Character {
-    Character::default()
+pub fn new_character(state: State<AppState>) -> Character {
+    let defaults: Option<Character> = state.store.lock().unwrap().get_setting("character_defaults").ok().flatten();
+    let mut c = defaults.unwrap_or_default();
+    let blank = Character::default();
+    c.id = String::new();
+    c.name = String::new();
+    c.avatar = None;
+    c.tagline = String::new();
+    c.backstory = blank.backstory;
+    c.greetings = Vec::new();
+    c.learned = blank.learned;
+    c.lore = Vec::new();
+    c.created_at = String::new();
+    c.updated_at = String::new();
+    c
+}
+
+/// Saves this character's settings as the starting point for new companions.
+#[tauri::command]
+pub fn save_character_defaults(state: State<AppState>, value: Option<Character>) -> CmdResult<()> {
+    let store = state.store.lock().unwrap();
+    match value {
+        Some(c) => store.set_setting("character_defaults", &c).map_err(err),
+        None => store.set_setting("character_defaults", &Character::default()).map_err(err),
+    }
+}
+
+fn sheet_from_reply(text: &str, base: &Character) -> CmdResult<Character> {
+    let v = prompt::extract_json(text).ok_or("The model didn't return a character sheet. Try again or use a bigger model.")?;
+    let mut c: Character = serde_json::from_value(v).map_err(|e| format!("The model's sheet didn't fit: {e}"))?;
+    c.id = base.id.clone();
+    c.avatar = base.avatar.clone();
+    c.created_at = base.created_at.clone();
+    c.learned = base.learned.clone();
+    c.model = base.model.clone();
+    if c.age < ember_core::character::MIN_CHARACTER_AGE {
+        return Err("The model made a character under 18. Ember only creates adults; adjust the description and try again.".into());
+    }
+    Ok(c)
+}
+
+/// Invents a full character from a description. Not saved; opens in the studio.
+#[tauri::command]
+pub async fn generate_character(state: State<'_, AppState>, description: String, engine_id: Option<String>) -> CmdResult<Character> {
+    let base = new_character(state.clone());
+    let profile: UserProfile = state.store.lock().unwrap().get_setting("profile").ok().flatten().unwrap_or_default();
+    let mut probe = base.clone();
+    if let Some(e) = engine_id {
+        probe.model.engine_id = e;
+    }
+    let engine = engine_for(&state, &probe)?;
+    let mut s = probe.model.clone();
+    s.temperature = 0.9;
+    s.max_tokens = 3500;
+    let text = engine::chat_once(&engine, &prompt::generate_request(&description, &profile.name), &s).await.map_err(err)?;
+    let mut c = sheet_from_reply(&text, &base)?;
+    c.model = probe.model;
+    Ok(c)
+}
+
+/// Applies a plain-language change to a character ("make her more jealous"). Not saved.
+#[tauri::command]
+pub async fn refine_character(state: State<'_, AppState>, character: Character, instruction: String) -> CmdResult<Character> {
+    let engine = engine_for(&state, &character)?;
+    let mut s = character.model.clone();
+    s.temperature = 0.7;
+    s.max_tokens = 3500;
+    let text = engine::chat_once(&engine, &prompt::refine_request(&character, &instruction), &s).await.map_err(err)?;
+    let mut c = sheet_from_reply(&text, &character)?;
+    // Live relationship numbers are the story's, not the sheet editor's.
+    c.relationship.affection = character.relationship.affection;
+    c.relationship.trust = character.relationship.trust;
+    c.relationship.mood = character.relationship.mood.clone();
+    Ok(c)
 }
 
 #[tauri::command]
@@ -256,6 +363,11 @@ struct Prepared {
     character: Character,
     engine: EngineConfig,
     messages: Vec<ChatMessage>,
+    /// History messages that didn't fit the context this time.
+    dropped: usize,
+    /// How many messages the stored summary already covers.
+    summarized: usize,
+    user_name: String,
 }
 
 /// Gathers everything for a reply while holding the lock, then releases it.
@@ -269,6 +381,7 @@ fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdRe
         history.truncate(end);
     }
     let memories = store.list_memories(&character.id).map_err(err)?;
+    let summary = if character.consistency.summaries { store.get_summary(chat_id).map_err(err)? } else { None };
     let last_seen = store
         .last_user_message_at(&character.id)
         .ok()
@@ -282,10 +395,12 @@ fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdRe
     } else {
         chat.scenario.clone()
     };
-    // Keep the prompt focused: pinned memories plus the 30 most recent.
-    let memories: Vec<Memory> = memories.into_iter().take(30).collect();
+    // Pinned memories, then the ones that match what's being talked about.
+    let recent = prompt::recent_text(&history, character.consistency.recall_window.max(1) as usize);
+    let memories = prompt::select_memories(&memories, &recent, character.consistency.memory_slots as usize);
     let engine = engine_for(state, &character)?;
-    let messages = prompt::build_messages(&PromptInput {
+    // A summary only stands in for messages that no longer fit.
+    let built = prompt::build_messages(&PromptInput {
         character: &character,
         user: &profile,
         scenario: &scenario,
@@ -293,8 +408,17 @@ fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdRe
         history: &history,
         now: Local::now(),
         last_seen,
+        summary: summary.as_ref().map(|(_, t)| t.as_str()),
     });
-    Ok(Prepared { character, engine, messages })
+    let summarized = summary.map(|(n, _)| n).unwrap_or(0);
+    Ok(Prepared {
+        character,
+        engine,
+        messages: built.messages,
+        dropped: built.dropped,
+        summarized,
+        user_name: if profile.name.is_empty() { "User".into() } else { profile.name },
+    })
 }
 
 async fn stream_reply(state: &AppState, p: &Prepared, channel: &Channel<StreamEvent>) -> CmdResult<String> {
@@ -341,6 +465,9 @@ pub async fn send_message(
     };
     let msg = state.store.lock().unwrap().add_message(&chat_id, Role::Character, &reply).map_err(err)?;
     let _ = channel.send(StreamEvent::Done { message: msg.clone() });
+    if p.character.consistency.summaries && p.dropped > p.summarized {
+        spawn_summary(app.clone(), chat_id.clone(), p.character.clone(), p.engine.clone(), p.summarized, p.dropped, p.user_name.clone());
+    }
     if role == Role::User && settings(&state).auto_reflect {
         spawn_reflection(app, p, text, reply);
     }
@@ -395,8 +522,9 @@ pub async fn preview_reply(
         history: &history,
         now: Local::now(),
         last_seen: None,
+        summary: None,
     });
-    let p = Prepared { character, engine, messages };
+    let p = Prepared { character, engine, messages: messages.messages, dropped: 0, summarized: 0, user_name: String::new() };
     let text = stream_reply(&state, &p, &channel).await?;
     Ok(text)
 }
@@ -439,7 +567,7 @@ fn spawn_reflection(app: AppHandle, p: Prepared, user_text: String, reply: Strin
         };
         c.relationship.affection = step(c.relationship.affection, r.affection);
         c.relationship.trust = step(c.relationship.trust, r.trust);
-        if let Some(m) = r.mood.filter(|m| !m.trim().is_empty() && m.len() < 40) {
+        if let Some(m) = r.mood.as_ref().filter(|m| !m.trim().is_empty() && m.len() < 40) {
             c.relationship.mood = m.trim().to_lowercase();
         }
         let _ = store.save_character(c.clone());
@@ -449,14 +577,60 @@ fn spawn_reflection(app: AppHandle, p: Prepared, user_text: String, reply: Strin
             .into_iter()
             .map(|m| m.text.to_lowercase())
             .collect();
-        for m in r.memories.iter().map(|m| m.trim()).filter(|m| m.len() > 3).take(3) {
+        for (m, cat) in r.memory_items().into_iter().take(3) {
             if !existing.contains(&m.to_lowercase()) {
-                let _ = store.add_memory(&c.id, m, false);
+                let _ = store.add_memory(&c.id, &m, &cat, false);
             }
         }
         drop(store);
         let _ = app.emit("character-updated", c.id.clone());
     });
+}
+
+/// Folds the messages that fell out of the context into the chat's running summary.
+fn spawn_summary(
+    app: AppHandle,
+    chat_id: String,
+    character: Character,
+    engine: EngineConfig,
+    from: usize,
+    to: usize,
+    user_name: String,
+) {
+    tauri::async_runtime::spawn(async move {
+        let (previous, msgs) = {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            let Ok(all) = store.list_messages(&chat_id) else { return };
+            let prev = store.get_summary(&chat_id).ok().flatten().map(|(_, t)| t);
+            (prev, all[from.min(all.len())..to.min(all.len())].to_vec())
+        };
+        if msgs.is_empty() {
+            return;
+        }
+        let req = prompt::summary_request(&character, previous.as_deref(), &msgs, &user_name);
+        let mut s = character.model.clone();
+        s.temperature = 0.3;
+        s.max_tokens = 500;
+        let Ok(text) = engine::chat_once(&engine, &req, &s).await else { return };
+        if text.trim().is_empty() {
+            return;
+        }
+        let state = app.state::<AppState>();
+        let _ = state.store.lock().unwrap().set_summary(&chat_id, to, text.trim());
+    });
+}
+
+#[tauri::command]
+pub fn get_summary(state: State<AppState>, chat_id: String) -> CmdResult<Option<String>> {
+    Ok(state.store.lock().unwrap().get_summary(&chat_id).map_err(err)?.map(|(_, t)| t))
+}
+
+#[tauri::command]
+pub fn set_summary(state: State<AppState>, chat_id: String, text: String) -> CmdResult<()> {
+    let store = state.store.lock().unwrap();
+    let upto = store.get_summary(&chat_id).map_err(err)?.map(|(n, _)| n).unwrap_or(0);
+    store.set_summary(&chat_id, upto, &text).map_err(err)
 }
 
 // ---- memories ----
@@ -467,13 +641,110 @@ pub fn list_memories(state: State<AppState>, character_id: String) -> CmdResult<
 }
 
 #[tauri::command]
-pub fn add_memory(state: State<AppState>, character_id: String, text: String, pinned: bool) -> CmdResult<Memory> {
-    state.store.lock().unwrap().add_memory(&character_id, &text, pinned).map_err(err)
+pub fn add_memory(state: State<AppState>, character_id: String, text: String, category: String, pinned: bool) -> CmdResult<Memory> {
+    state.store.lock().unwrap().add_memory(&character_id, &text, &category, pinned).map_err(err)
 }
 
 #[tauri::command]
-pub fn update_memory(state: State<AppState>, id: String, text: String, pinned: bool) -> CmdResult<()> {
-    state.store.lock().unwrap().update_memory(&id, &text, pinned).map_err(err)
+pub fn update_memory(state: State<AppState>, id: String, text: String, category: String, pinned: bool) -> CmdResult<()> {
+    state.store.lock().unwrap().update_memory(&id, &text, &category, pinned).map_err(err)
+}
+
+// ---- training ----
+
+/// Thumbs up (1), down (-1) or clear (0) on a character reply. A thumbs up also
+/// keeps the exchange as an example of the voice the user likes.
+#[tauri::command]
+pub fn rate_message(state: State<AppState>, message_id: String, rating: i8, note: String) -> CmdResult<Character> {
+    let store = state.store.lock().unwrap();
+    let (chat_id, index) = store.message_position(&message_id).map_err(err)?;
+    let chat = store.get_chat(&chat_id).map_err(err)?;
+    let msgs = store.list_messages(&chat_id).map_err(err)?;
+    let reply = msgs[index].text().to_string();
+    store.rate_message(&chat.character_id, &message_id, rating, &note, &reply).map_err(err)?;
+    let mut c = store.get_character(&chat.character_id).map_err(err)?;
+    let user_line = msgs[..index].iter().rev().find(|m| m.role == Role::User).map(|m| m.text().to_string());
+    let example = match user_line {
+        Some(u) => format!("{{{{user}}}}: {u}\n{{{{char}}}}: {reply}"),
+        None => format!("{{{{char}}}}: {reply}"),
+    };
+    c.learned.liked_examples.retain(|e| e != &example);
+    if rating > 0 {
+        c.learned.liked_examples.insert(0, example);
+        c.learned.liked_examples.truncate(8);
+    }
+    store.save_character(c).map_err(err)
+}
+
+#[tauri::command]
+pub fn list_feedback(state: State<AppState>, character_id: String) -> CmdResult<Vec<Feedback>> {
+    state.store.lock().unwrap().list_feedback(&character_id).map_err(err)
+}
+
+/// Condenses all ratings and notes into style rules the character follows.
+#[tauri::command]
+pub async fn learn_style(state: State<'_, AppState>, character_id: String) -> CmdResult<Character> {
+    let (c, feedback) = {
+        let store = state.store.lock().unwrap();
+        (store.get_character(&character_id).map_err(err)?, store.list_feedback(&character_id).map_err(err)?)
+    };
+    if feedback.is_empty() {
+        return Err("Rate a few replies first (thumbs up or down, with a note if you like).".into());
+    }
+    let engine = engine_for(&state, &c)?;
+    let mut s = c.model.clone();
+    s.temperature = 0.3;
+    s.max_tokens = 600;
+    let notes = engine::chat_once(&engine, &prompt::learn_request(&c, &feedback), &s).await.map_err(err)?;
+    let store = state.store.lock().unwrap();
+    let mut c = store.get_character(&character_id).map_err(err)?;
+    c.learned.style_notes = notes.trim().to_string();
+    store.save_character(c).map_err(err)
+}
+
+/// Exports liked conversations as JSONL chat samples, for fine-tuning a local
+/// model (mlx-lm LoRA, Unsloth, Axolotl all read this format).
+#[tauri::command]
+pub fn export_training_data(state: State<AppState>, character_id: String) -> CmdResult<String> {
+    let store = state.store.lock().unwrap();
+    let c = store.get_character(&character_id).map_err(err)?;
+    let profile: UserProfile = store.get_setting("profile").ok().flatten().unwrap_or_default();
+    let liked: std::collections::HashSet<String> = store
+        .list_feedback(&character_id)
+        .map_err(err)?
+        .into_iter()
+        .filter(|f| f.rating > 0)
+        .map(|f| f.message_id)
+        .collect();
+    if liked.is_empty() {
+        return Err("No liked replies yet. Give a thumbs up to replies you want the model to learn from.".into());
+    }
+    let mut out = String::new();
+    for chat in store.list_chats(&character_id).map_err(err)? {
+        let msgs = store.list_messages(&chat.id).map_err(err)?;
+        for (i, m) in msgs.iter().enumerate() {
+            if !liked.contains(&m.id) {
+                continue;
+            }
+            let start = i.saturating_sub(20);
+            let input = PromptInput {
+                character: &c,
+                user: &profile,
+                scenario: &chat.scenario,
+                memories: &[],
+                history: &msgs[start..i],
+                now: Local::now(),
+                last_seen: None,
+                summary: None,
+            };
+            let mut sample = prompt::build_messages(&input).messages;
+            sample.retain(|x| !(x.role == "system" && x.content.starts_with("[Stay in character")));
+            sample.push(ChatMessage::new("assistant", m.text()));
+            out.push_str(&serde_json::to_string(&serde_json::json!({ "messages": sample })).map_err(err)?);
+            out.push('\n');
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]

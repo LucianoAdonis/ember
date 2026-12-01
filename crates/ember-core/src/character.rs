@@ -17,6 +17,10 @@ pub struct Character {
     pub pronouns: String,
     pub occupation: String,
     pub location: String,
+    /// Human, elf, android… anything the story needs.
+    pub species: String,
+    /// The world they live in: modern day, a fantasy kingdom, a space station.
+    pub world: String,
     /// Data URL or file path of the avatar image.
     pub avatar: Option<String>,
     pub tagline: String,
@@ -28,6 +32,10 @@ pub struct Character {
     pub relationship: Relationship,
     pub content: ContentDial,
     pub model: ModelSettings,
+    pub consistency: Consistency,
+    pub learned: Learned,
+    /// World and backstory entries pulled into the prompt when their keywords come up.
+    pub lore: Vec<LoreEntry>,
 
     /// Opening messages; the chat starts with one of them.
     pub greetings: Vec<String>,
@@ -51,6 +59,8 @@ impl Default for Character {
             pronouns: "she/her".into(),
             occupation: String::new(),
             location: String::new(),
+            species: "human".into(),
+            world: String::new(),
             avatar: None,
             tagline: String::new(),
             appearance: Appearance::default(),
@@ -60,6 +70,9 @@ impl Default for Character {
             relationship: Relationship::default(),
             content: ContentDial::default(),
             model: ModelSettings::default(),
+            consistency: Consistency::default(),
+            learned: Learned::default(),
+            lore: Vec::new(),
             greetings: Vec::new(),
             example_dialogues: String::new(),
             default_scenario: String::new(),
@@ -100,6 +113,15 @@ pub struct Personality {
     pub neediness: u8,
     pub curiosity: u8,
     pub verbosity: u8,
+    pub humor: u8,
+    pub intellect: u8,
+    pub energy: u8,
+    /// 0 = submissive, 100 = dominant.
+    pub dominance: u8,
+    pub romanticism: u8,
+    pub patience: u8,
+    /// User-defined sliders for anything the built-in ones don't cover.
+    pub custom: Vec<CustomSlider>,
     /// Free-text traits ("loves bad puns", "secretly competitive").
     pub traits: Vec<String>,
     pub likes: Vec<String>,
@@ -119,11 +141,77 @@ impl Default for Personality {
             neediness: 30,
             curiosity: 65,
             verbosity: 45,
+            humor: 60,
+            intellect: 60,
+            energy: 55,
+            dominance: 50,
+            romanticism: 60,
+            patience: 60,
+            custom: Vec::new(),
             traits: Vec::new(),
             likes: Vec::new(),
             dislikes: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomSlider {
+    pub name: String,
+    pub low: String,
+    pub high: String,
+    pub value: u8,
+}
+
+/// Settings that keep a character consistent over long relationships.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Consistency {
+    /// Short note repeated right before every reply ("stays playful, never formal").
+    pub reminder: String,
+    /// Also repeat the core identity (name, age, key traits) before every reply.
+    pub auto_reminder: bool,
+    /// How many memories go into each prompt besides pinned ones.
+    pub memory_slots: u32,
+    /// Summarize old messages that no longer fit the context, so nothing is forgotten.
+    pub summaries: bool,
+    /// How many recent messages are scanned for memory and lore keywords.
+    pub recall_window: u32,
+}
+
+impl Default for Consistency {
+    fn default() -> Self {
+        Self { reminder: String::new(), auto_reminder: true, memory_slots: 12, summaries: true, recall_window: 6 }
+    }
+}
+
+/// What the character has picked up from the user's ratings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Learned {
+    /// Style rules condensed from feedback; editable.
+    pub style_notes: String,
+    /// Exchanges the user rated up, used as voice examples.
+    pub liked_examples: Vec<String>,
+    pub use_liked_examples: bool,
+}
+
+impl Default for Learned {
+    fn default() -> Self {
+        Self { style_notes: String::new(), liked_examples: Vec::new(), use_liked_examples: true }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LoreEntry {
+    pub title: String,
+    /// Words that pull this entry into the prompt.
+    pub keys: Vec<String>,
+    pub text: String,
+    /// Always included, whatever the keywords.
+    pub always: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -298,12 +386,18 @@ impl Character {
             self.personality.neediness,
             self.personality.curiosity,
             self.personality.verbosity,
+            self.personality.humor,
+            self.personality.intellect,
+            self.personality.energy,
+            self.personality.dominance,
+            self.personality.romanticism,
+            self.personality.patience,
             self.speech.emoji_use,
             self.relationship.affection,
             self.relationship.trust,
             self.content.romance,
         ];
-        if sliders.iter().any(|v| *v > 100) {
+        if sliders.iter().chain(self.personality.custom.iter().map(|c| &c.value)).any(|v| *v > 100) {
             return Err(Error::Invalid("Sliders go from 0 to 100.".into()));
         }
         Ok(())

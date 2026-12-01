@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Local, Timelike};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::character::{Character, Explicitness, TextingStyle};
 use crate::chat::{Memory, Message, Role, Scenario, UserProfile};
@@ -28,6 +29,54 @@ pub struct PromptInput<'a> {
     pub now: DateTime<Local>,
     /// When the user last wrote before this message, if ever.
     pub last_seen: Option<DateTime<Local>>,
+    /// Rolling summary of messages that no longer fit the context.
+    pub summary: Option<&'a str>,
+}
+
+/// The messages to send, and how many history messages were left out to fit.
+pub struct Built {
+    pub messages: Vec<ChatMessage>,
+    pub dropped: usize,
+}
+
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 3)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Text of the last `n` messages, for keyword matching.
+pub fn recent_text(history: &[Message], n: usize) -> String {
+    history[history.len().saturating_sub(n)..].iter().map(|m| m.text()).collect::<Vec<_>>().join("\n")
+}
+
+/// Picks the memories for this turn: every pinned one, then the most relevant to
+/// what is being talked about, then the newest, up to `slots` unpinned ones.
+pub fn select_memories(all: &[Memory], recent: &str, slots: usize) -> Vec<Memory> {
+    let recent_words: std::collections::HashSet<String> = words(recent).into_iter().collect();
+    let mut pinned: Vec<Memory> = all.iter().filter(|m| m.pinned).cloned().collect();
+    let mut rest: Vec<(usize, usize, &Memory)> = all
+        .iter()
+        .filter(|m| !m.pinned)
+        .enumerate()
+        .map(|(i, m)| (words(&m.text).iter().filter(|w| recent_words.contains(*w)).count(), i, m))
+        .collect();
+    // Most overlapping first; ties keep the store's newest-first order.
+    rest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    pinned.extend(rest.into_iter().take(slots).map(|(_, _, m)| m.clone()));
+    pinned
+}
+
+/// Lore entries that are always on or whose keywords appear in the recent text.
+pub fn active_lore<'a>(c: &'a Character, recent: &str) -> Vec<&'a crate::character::LoreEntry> {
+    let lower = recent.to_lowercase();
+    c.lore
+        .iter()
+        .filter(|e| !e.text.trim().is_empty())
+        .filter(|e| e.always || e.keys.iter().any(|k| !k.trim().is_empty() && lower.contains(&k.trim().to_lowercase())))
+        .collect()
 }
 
 /// Rough token estimate; good enough to keep under the context budget.
@@ -93,6 +142,12 @@ pub fn system_prompt(input: &PromptInput) -> String {
     if !c.location.is_empty() {
         s.push_str(&format!("Lives in: {}.\n", c.location));
     }
+    if !c.species.is_empty() && c.species.to_lowercase() != "human" {
+        s.push_str(&format!("You are a {}.\n", c.species));
+    }
+    if !c.world.is_empty() {
+        s.push_str(&format!("World: {}\n", substitute(&c.world, c, u)));
+    }
 
     let a = &c.appearance;
     let looks: Vec<&str> = [&a.body, &a.face, &a.hair, &a.eyes, &a.style]
@@ -115,11 +170,31 @@ pub fn system_prompt(input: &PromptInput) -> String {
         ("sarcastic", p.sarcasm),
         ("clingy and needy", p.neediness),
         ("curious about the other person", p.curiosity),
+        ("funny", p.humor),
+        ("intellectual", p.intellect),
+        ("energetic", p.energy),
+        ("romantic", p.romanticism),
+        ("patient", p.patience),
     ];
     let mut traits: Vec<String> = sliders
         .iter()
         .filter_map(|(name, v)| level(*v).map(|l| format!("{l} {name}")))
         .collect();
+    match p.dominance {
+        0..=20 => traits.push("very submissive, likes to be led".into()),
+        21..=40 => traits.push("tends to let the other person lead".into()),
+        60..=79 => traits.push("tends to take the lead".into()),
+        80..=100 => traits.push("dominant, takes charge".into()),
+        _ => {}
+    }
+    for cs in p.custom.iter().filter(|cs| !cs.name.trim().is_empty()) {
+        let ends = if cs.low.is_empty() && cs.high.is_empty() {
+            String::new()
+        } else {
+            format!(" (0 = {}, 100 = {})", cs.low, cs.high)
+        };
+        traits.push(format!("{}: {}/100{ends}", cs.name.trim(), cs.value));
+    }
     traits.extend(p.traits.iter().cloned());
     s.push_str("\n## Personality\n");
     if !traits.is_empty() {
@@ -170,6 +245,20 @@ pub fn system_prompt(input: &PromptInput) -> String {
     ));
     if !u.about.is_empty() {
         s.push_str(&format!("About {user_name}: {}\n", u.about));
+    }
+
+    let recent = recent_text(input.history, c.consistency.recall_window.max(1) as usize);
+    let lore = active_lore(c, &recent);
+    if !lore.is_empty() {
+        s.push_str("\n## World and lore\n");
+        for e in lore {
+            let title = if e.title.is_empty() { String::new() } else { format!("{}: ", e.title) };
+            s.push_str(&format!("- {title}{}\n", substitute(e.text.trim(), c, u)));
+        }
+    }
+
+    if let Some(summary) = input.summary.filter(|t| !t.trim().is_empty()) {
+        s.push_str(&format!("\n## Story so far\n{}\n", summary.trim()));
     }
 
     if !input.memories.is_empty() {
@@ -262,6 +351,17 @@ pub fn system_prompt(input: &PromptInput) -> String {
         s.push_str(&format!("Never bring up: {}.\n", content.avoid_topics.join(", ")));
     }
 
+    let learned = &c.learned;
+    if !learned.style_notes.trim().is_empty() {
+        s.push_str(&format!("\n## What {user_name} likes in how you talk\n{}\n", learned.style_notes.trim()));
+    }
+    if learned.use_liked_examples && !learned.liked_examples.is_empty() {
+        s.push_str("\n## Replies of yours they loved (match this voice)\n");
+        for ex in learned.liked_examples.iter().take(6) {
+            s.push_str(&format!("{}\n---\n", ex.trim()));
+        }
+    }
+
     if !c.example_dialogues.trim().is_empty() {
         s.push_str(&format!(
             "\n## Examples of how you talk\n{}\n",
@@ -274,8 +374,34 @@ pub fn system_prompt(input: &PromptInput) -> String {
     s
 }
 
+/// The short note repeated right before every reply to keep the character steady.
+pub fn reminder(c: &Character) -> Option<String> {
+    let mut parts = Vec::new();
+    if c.consistency.auto_reminder {
+        let p = &c.personality;
+        let mut core: Vec<String> = p.traits.iter().take(3).cloned().collect();
+        if let Some(tone) = Some(&c.speech.tone).filter(|t| !t.is_empty()) {
+            core.push(format!("{tone} tone"));
+        }
+        let core = if core.is_empty() { String::new() } else { format!(" ({})", core.join(", ")) };
+        parts.push(format!(
+            "Stay in character as {}, {} years old{core}. Keep the same voice, memories and feelings as before.",
+            c.name,
+            c.age.max(18)
+        ));
+    }
+    if !c.consistency.reminder.trim().is_empty() {
+        parts.push(c.consistency.reminder.trim().to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("[{}]", parts.join(" ")))
+    }
+}
+
 /// Builds the full message list, dropping the oldest history to fit the budget.
-pub fn build_messages(input: &PromptInput) -> Vec<ChatMessage> {
+pub fn build_messages(input: &PromptInput) -> Built {
     let c = input.character;
     let system = system_prompt(input);
     let budget = c
@@ -286,6 +412,7 @@ pub fn build_messages(input: &PromptInput) -> Vec<ChatMessage> {
 
     let mut tail: Vec<ChatMessage> = Vec::new();
     let mut used = 0u32;
+    let mut dropped = 0usize;
     let last_index = input.history.len().saturating_sub(1);
     for (i, m) in input.history.iter().enumerate().rev() {
         let text = m.text();
@@ -301,6 +428,7 @@ pub fn build_messages(input: &PromptInput) -> Vec<ChatMessage> {
         };
         let cost = estimate_tokens(&msg.content);
         if used + cost > budget && !tail.is_empty() {
+            dropped = i + 1;
             break;
         }
         used += cost;
@@ -308,9 +436,14 @@ pub fn build_messages(input: &PromptInput) -> Vec<ChatMessage> {
     }
     tail.reverse();
 
+    if let Some(r) = reminder(c) {
+        // Just before the latest message, so it is fresh when the model answers.
+        let at = tail.len().saturating_sub(1);
+        tail.insert(at, ChatMessage::new("system", r));
+    }
     let mut out = vec![ChatMessage::new("system", system)];
     out.extend(tail);
-    out
+    Built { messages: out, dropped }
 }
 
 /// Asks the model for three short replies the user could send next.
@@ -341,7 +474,7 @@ pub fn reflection_request(c: &Character, user_text: &str, reply: &str) -> Vec<Ch
             format!(
                 "You track the inner state of {name} in a story. Current affection {a}/100, trust {t}/100, mood \"{m}\". \
                  Read the latest exchange and answer with JSON only: \
-                 {{\"affection\":0-100,\"trust\":0-100,\"mood\":\"one or two words\",\"memories\":[\"lasting facts about the user or the relationship worth remembering, if any\"]}}. \
+                 {{\"affection\":0-100,\"trust\":0-100,\"mood\":\"one or two words\",\"memories\":[{{\"text\":\"a lasting fact about the user or the relationship\",\"category\":\"about you|relationship|events|preferences|promises\"}}]}}. \
                  Change numbers by at most 5 per exchange. Leave memories empty unless something new and lasting was said.",
                 name = c.name,
                 a = r.affection,
@@ -359,7 +492,132 @@ pub struct Reflection {
     pub affection: Option<i64>,
     pub trust: Option<i64>,
     pub mood: Option<String>,
-    pub memories: Vec<String>,
+    /// Either plain strings or `{text, category}` objects, depending on the model.
+    pub memories: Vec<Value>,
+}
+
+impl Reflection {
+    /// (text, category) pairs from whatever shape the model used.
+    pub fn memory_items(&self) -> Vec<(String, String)> {
+        self.memories
+            .iter()
+            .filter_map(|m| match m {
+                Value::String(t) => Some((t.clone(), String::new())),
+                Value::Object(o) => Some((
+                    o.get("text")?.as_str()?.to_string(),
+                    o.get("category").and_then(Value::as_str).unwrap_or("").to_string(),
+                )),
+                _ => None,
+            })
+            .map(|(t, c)| (t.trim().to_string(), c.trim().to_lowercase()))
+            .filter(|(t, _)| t.chars().count() > 3)
+            .collect()
+    }
+}
+
+/// Folds messages that fell out of the context into the running summary.
+pub fn summary_request(c: &Character, previous: Option<&str>, messages: &[Message], user_name: &str) -> Vec<ChatMessage> {
+    let mut transcript = String::new();
+    for m in messages {
+        let who = match m.role {
+            Role::User => user_name,
+            Role::Character => c.name.as_str(),
+            Role::Narrator => "Narrator",
+            Role::Direction => continue,
+        };
+        transcript.push_str(&format!("{who}: {}\n", m.text()));
+    }
+    vec![
+        ChatMessage::new(
+            "system",
+            format!(
+                "You keep the running story summary for a long conversation between {name} and {user}. \
+                 Merge the earlier summary with the new messages into one summary of at most 250 words, in past tense, \
+                 keeping names, places, promises, feelings, inside jokes and anything {name} should remember. Plain text only.",
+                name = c.name,
+                user = user_name
+            ),
+        ),
+        ChatMessage::new(
+            "user",
+            format!("Earlier summary:\n{}\n\nNew messages:\n{transcript}", previous.unwrap_or("(none)")),
+        ),
+    ]
+}
+
+const SHEET_GUIDE: &str = "Fields (all optional except name and age): name, age (an adult, 18 or over), pronouns, occupation, location, species, world, tagline, \
+appearance {body, face, hair, eyes, style, currentOutfit, imagePrompt}, \
+personality {warmth, playfulness, confidence, flirtiness, shyness, jealousy, sarcasm, neediness, curiosity, verbosity, humor, intellect, energy, dominance, romanticism, patience: numbers 0-100; traits, likes, dislikes: string arrays}, \
+speech {style: texting|roleplay|prose, tone, vocabulary, catchphrases: string array, emojiUse 0-100, language}, \
+backstory {history, family, goals, secrets: string array}, \
+relationship {stage: strangers|acquaintances|friends|dating|partners|married, howWeMet, whatTheyCallUser, sharedHistory}, \
+content {explicitness: clean|suggestive|explicit, romance 0-100}, \
+greetings: string array (2-3 opening messages in their voice), exampleDialogues (a few lines using {{user}} and {{char}}), defaultScenario, \
+lore: array of {title, keys: string array, text, always: boolean} for world details.";
+
+/// Asks the model to invent a full character sheet from a short description.
+pub fn generate_request(description: &str, user_name: &str) -> Vec<ChatMessage> {
+    vec![
+        ChatMessage::new(
+            "system",
+            format!(
+                "You design characters for a companion roleplay app for adults. Every character is an adult, 18 or older. \
+                 Turn the user's idea into a vivid, specific, consistent character sheet. Invent concrete details \
+                 (names of places, habits, quirks) rather than generic ones. The person chatting with them is called {user}. \
+                 Answer with one JSON object only, no prose. {SHEET_GUIDE}",
+                user = if user_name.is_empty() { "the user" } else { user_name }
+            ),
+        ),
+        ChatMessage::new("user", description.to_string()),
+    ]
+}
+
+/// Asks the model to apply an instruction to an existing sheet.
+pub fn refine_request(current: &Character, instruction: &str) -> Vec<ChatMessage> {
+    let mut sheet = current.clone();
+    sheet.avatar = None;
+    sheet.learned = Default::default();
+    let json = serde_json::to_string(&sheet).unwrap_or_default();
+    vec![
+        ChatMessage::new(
+            "system",
+            format!(
+                "You edit character sheets for a companion roleplay app for adults. The character must stay an adult (18 or older). \
+                 Apply the user's change to the sheet, keep everything they didn't ask to change, and keep the sheet consistent. \
+                 Answer with the complete updated sheet as one JSON object only, no prose. {SHEET_GUIDE}"
+            ),
+        ),
+        ChatMessage::new("user", format!("Current sheet:\n{json}\n\nChange: {instruction}")),
+    ]
+}
+
+/// Asks the model to turn ratings and notes into short style rules.
+pub fn learn_request(c: &Character, feedback: &[crate::chat::Feedback]) -> Vec<ChatMessage> {
+    let mut lines = String::new();
+    for f in feedback.iter().take(40) {
+        let verdict = if f.rating > 0 { "LIKED" } else { "DISLIKED" };
+        let reply: String = f.reply.chars().take(400).collect();
+        lines.push_str(&format!("{verdict}: \"{reply}\""));
+        if !f.note.is_empty() {
+            lines.push_str(&format!(" (note: {})", f.note));
+        }
+        lines.push('\n');
+    }
+    vec![
+        ChatMessage::new(
+            "system",
+            format!(
+                "You coach the voice of {name}, a character in a companion app. From the user's ratings of {name}'s replies, \
+                 write at most 8 short, concrete style rules ({name} should..., {name} should not...) that capture what the user likes. \
+                 Keep rules from the current notes that still hold. Plain text, one rule per line, no preamble.",
+                name = c.name
+            ),
+        ),
+        ChatMessage::new(
+            "user",
+            format!("Current notes:\n{}\n\nRatings:\n{lines}", if c.learned.style_notes.is_empty() { "(none)" } else { &c.learned.style_notes }),
+        ),
+    ]
 }
 
 /// Pulls the first JSON object out of a model reply that may wrap it in prose or fences.
@@ -402,11 +660,14 @@ mod tests {
             history: &hist,
             now: Local::now(),
             last_seen: None,
+            summary: None,
         };
-        let out = build_messages(&input);
+        let out = build_messages(&input).messages;
         assert!(out[0].content.contains("26-year-old adult"));
-        assert_eq!(out.len(), 3);
-        assert_eq!(out[2].role, "user");
+        // system, greeting, reminder, user
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[2].role, "system");
+        assert_eq!(out[3].role, "user");
     }
 
     #[test]
@@ -426,9 +687,47 @@ mod tests {
             history: &hist,
             now: Local::now(),
             last_seen: None,
+            summary: None,
         };
-        let out = build_messages(&input);
-        assert!(out.len() < 21 && out.len() >= 2);
+        let built = build_messages(&input);
+        assert!(built.messages.len() < 22 && built.messages.len() >= 2);
+        assert!(built.dropped > 0);
+        assert_eq!(built.dropped + built.messages.len() - 2, 20);
+    }
+
+    #[test]
+    fn memory_selection_prefers_pinned_and_relevant() {
+        let mk = |t: &str, pinned: bool| Memory {
+            id: t.into(),
+            character_id: String::new(),
+            text: t.into(),
+            category: String::new(),
+            pinned,
+            created_at: String::new(),
+        };
+        let all = vec![mk("likes jazz", false), mk("dog named Pixel", false), mk("anniversary June", true)];
+        let picked = select_memories(&all, "how is Pixel doing?", 1);
+        assert_eq!(picked.len(), 2);
+        assert_eq!(picked[0].text, "anniversary June");
+        assert_eq!(picked[1].text, "dog named Pixel");
+    }
+
+    #[test]
+    fn lore_triggers_on_keywords() {
+        let mut c = Character { name: "Mia".into(), age: 26, ..Default::default() };
+        c.lore = vec![
+            crate::character::LoreEntry { title: "Bakery".into(), keys: vec!["bakery".into()], text: "Le Petit Four".into(), always: false },
+            crate::character::LoreEntry { title: "City".into(), keys: vec![], text: "Valparaíso".into(), always: true },
+        ];
+        assert_eq!(active_lore(&c, "see you at the Bakery").len(), 2);
+        assert_eq!(active_lore(&c, "hello").len(), 1);
+    }
+
+    #[test]
+    fn reflection_memories_any_shape() {
+        let r: Reflection = serde_json::from_str(r#"{"memories":["has a cat named Ozzy",{"text":"birthday is May 2","category":"About you"}]}"#).unwrap();
+        let items = r.memory_items();
+        assert_eq!(items[1], ("birthday is May 2".into(), "about you".into()));
     }
 
     #[test]

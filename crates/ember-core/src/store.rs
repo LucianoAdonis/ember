@@ -1,4 +1,9 @@
-//! SQLite storage for characters, chats, messages, memories and settings.
+//! SQLite storage for characters, chats, messages, memories, feedback and settings.
+//!
+//! When the vault is on, every private field (character sheets, chat titles and
+//! scenes, messages, memories, summaries, feedback, the user profile and engine
+//! keys) is sealed with the vault key before it touches the disk. Only ids,
+//! timestamps, roles and a few flags stay readable.
 
 use std::path::Path;
 
@@ -8,11 +13,14 @@ use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
 use crate::character::Character;
-use crate::chat::{Chat, Memory, Message, Role, Scenario};
+use crate::chat::{Chat, Feedback, Memory, Message, Role, Scenario};
 use crate::error::{Error, Result};
+use crate::vault::{self, VaultKey};
 
 pub struct Store {
     conn: Connection,
+    key: Option<VaultKey>,
+    vault_enabled: bool,
 }
 
 fn now() -> String {
@@ -22,6 +30,9 @@ fn now() -> String {
 fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
+
+/// Settings keys that stay readable while the vault is locked.
+const PLAIN_SETTINGS: &[&str] = &["app"];
 
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -52,27 +63,197 @@ CREATE TABLE IF NOT EXISTS memories (
     id TEXT PRIMARY KEY,
     character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
     text TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS summaries (
+    chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+    upto INTEGER NOT NULL,
+    text TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS feedback (
+    id TEXT PRIMARY KEY,
+    character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL,
+    rating INTEGER NOT NULL,
+    note TEXT NOT NULL,
+    reply TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS feedback_message ON feedback(message_id);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS vault (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    salt BLOB NOT NULL,
+    check_value TEXT NOT NULL
+);
 "#;
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultStatus {
+    pub enabled: bool,
+    pub unlocked: bool,
+}
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-        conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        Self::init(conn)
     }
 
     pub fn in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA secure_delete = ON;")?;
         conn.execute_batch(SCHEMA)?;
-        Ok(Self { conn })
+        let vault_enabled: bool = conn.query_row("SELECT COUNT(*) FROM vault", [], |r| r.get::<_, i64>(0))? > 0;
+        Ok(Self { conn, key: None, vault_enabled })
+    }
+
+    // ---- vault ----
+
+    pub fn vault_status(&self) -> VaultStatus {
+        VaultStatus { enabled: self.vault_enabled, unlocked: !self.vault_enabled || self.key.is_some() }
+    }
+
+    fn ensure_open(&self) -> Result<()> {
+        if self.vault_enabled && self.key.is_none() {
+            return Err(Error::Locked("The vault is locked.".into()));
+        }
+        Ok(())
+    }
+
+    pub fn unlock(&mut self, passphrase: &str) -> Result<()> {
+        let (salt, check): (Vec<u8>, String) = self
+            .conn
+            .query_row("SELECT salt, check_value FROM vault WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or_else(|| Error::Invalid("The vault is not turned on.".into()))?;
+        let key = vault::derive(passphrase, &salt)?;
+        if !vault::verify(&key, &check) {
+            return Err(Error::Locked("Wrong passphrase.".into()));
+        }
+        self.key = Some(key);
+        Ok(())
+    }
+
+    /// Forgets the key; private data can't be read until the next unlock.
+    pub fn lock(&mut self) {
+        if self.vault_enabled {
+            self.key = None;
+        }
+    }
+
+    /// Turns the vault on (or changes the passphrase) and re-seals everything.
+    pub fn set_passphrase(&mut self, current: Option<&str>, new_pass: &str) -> Result<()> {
+        if self.vault_enabled {
+            self.unlock(current.unwrap_or(""))?;
+        }
+        let salt = vault::new_salt();
+        let key = vault::derive(new_pass, &salt)?;
+        self.reseal(Some(key.clone()))?;
+        self.conn.execute(
+            "INSERT INTO vault(id, salt, check_value) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET salt = excluded.salt, check_value = excluded.check_value",
+            params![salt, vault::check_value(&key)],
+        )?;
+        self.vault_enabled = true;
+        self.key = Some(key);
+        Ok(())
+    }
+
+    /// Turns the vault off: everything is written back readable.
+    pub fn disable_vault(&mut self, passphrase: &str) -> Result<()> {
+        self.unlock(passphrase)?;
+        self.reseal(None)?;
+        self.conn.execute("DELETE FROM vault", [])?;
+        self.vault_enabled = false;
+        self.key = None;
+        Ok(())
+    }
+
+    /// Rewrites every private column with `new_key` (or readable when `None`), in one transaction.
+    fn reseal(&mut self, new_key: Option<VaultKey>) -> Result<()> {
+        // (table, key column, private columns)
+        const COLS: &[(&str, &str, &[&str])] = &[
+            ("characters", "id", &["data"]),
+            ("chats", "id", &["title", "scenario"]),
+            ("messages", "id", &["variants"]),
+            ("memories", "id", &["text"]),
+            ("summaries", "chat_id", &["text"]),
+            ("feedback", "id", &["note", "reply"]),
+            ("settings", "key", &["value"]),
+        ];
+        let tx = self.conn.transaction()?;
+        for (table, idcol, cols) in COLS {
+            let select = format!("SELECT {idcol}, {} FROM {table}", cols.join(", "));
+            let rows: Vec<Vec<String>> = {
+                let mut st = tx.prepare(&select)?;
+                let n = cols.len() + 1;
+                let rows = st.query_map([], |r| (0..n).map(|i| r.get::<_, String>(i)).collect())?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for row in rows {
+                if *table == "settings" && PLAIN_SETTINGS.contains(&row[0].as_str()) {
+                    continue;
+                }
+                let mut values = Vec::new();
+                for v in &row[1..] {
+                    let plain = if vault::is_sealed(v) {
+                        let k = self.key.as_ref().ok_or_else(|| Error::Locked("The vault is locked.".into()))?;
+                        vault::open(k, v)?
+                    } else {
+                        v.clone()
+                    };
+                    values.push(match &new_key {
+                        Some(k) => vault::seal(k, &plain),
+                        None => plain,
+                    });
+                }
+                let sets: Vec<String> = cols.iter().enumerate().map(|(i, c)| format!("{c} = ?{}", i + 2)).collect();
+                let sql = format!("UPDATE {table} SET {} WHERE {idcol} = ?1", sets.join(", "));
+                let mut p: Vec<&dyn rusqlite::ToSql> = vec![&row[0]];
+                for v in &values {
+                    p.push(v);
+                }
+                tx.execute(&sql, p.as_slice())?;
+            }
+        }
+        tx.commit()?;
+        // Old readable copies can linger in free pages and the write-ahead log; scrub them.
+        self.conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    fn seal(&self, plain: &str) -> String {
+        match &self.key {
+            Some(k) if self.vault_enabled => vault::seal(k, plain),
+            _ => plain.to_string(),
+        }
+    }
+
+    fn unseal(&self, stored: String) -> Result<String> {
+        if !vault::is_sealed(&stored) {
+            return Ok(stored);
+        }
+        let k = self.key.as_ref().ok_or_else(|| Error::Locked("The vault is locked.".into()))?;
+        vault::open(k, &stored)
+    }
+
+    fn seal_json<T: Serialize>(&self, v: &T) -> Result<String> {
+        Ok(self.seal(&serde_json::to_string(v)?))
+    }
+
+    fn unseal_json<T: DeserializeOwned>(&self, stored: String) -> Result<T> {
+        Ok(serde_json::from_str(&self.unseal(stored)?)?)
     }
 
     // ---- settings ----
@@ -82,16 +263,22 @@ impl Store {
             .conn
             .query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0))
             .optional()?;
-        Ok(match raw {
-            Some(r) => Some(serde_json::from_str(&r)?),
-            None => None,
-        })
+        match raw {
+            Some(r) => Ok(Some(self.unseal_json(r)?)),
+            None => Ok(None),
+        }
     }
 
     pub fn set_setting<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        let stored = if PLAIN_SETTINGS.contains(&key) {
+            serde_json::to_string(value)?
+        } else {
+            self.ensure_open()?;
+            self.seal_json(value)?
+        };
         self.conn.execute(
             "INSERT INTO settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, serde_json::to_string(value)?],
+            params![key, stored],
         )?;
         Ok(())
     }
@@ -99,26 +286,29 @@ impl Store {
     // ---- characters ----
 
     pub fn list_characters(&self) -> Result<Vec<Character>> {
+        self.ensure_open()?;
         let mut st = self.conn.prepare("SELECT data FROM characters ORDER BY updated_at DESC")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for raw in rows {
-            out.push(serde_json::from_str(&raw?)?);
+            out.push(self.unseal_json(raw?)?);
         }
         Ok(out)
     }
 
     pub fn get_character(&self, id: &str) -> Result<Character> {
+        self.ensure_open()?;
         let raw: Option<String> = self
             .conn
             .query_row("SELECT data FROM characters WHERE id = ?1", [id], |r| r.get(0))
             .optional()?;
         let raw = raw.ok_or_else(|| Error::NotFound(format!("character {id}")))?;
-        Ok(serde_json::from_str(&raw)?)
+        self.unseal_json(raw)
     }
 
     /// Validates and saves; assigns an id and timestamps on first save.
     pub fn save_character(&self, mut c: Character) -> Result<Character> {
+        self.ensure_open()?;
         c.validate()?;
         let ts = now();
         if c.id.is_empty() {
@@ -129,7 +319,7 @@ impl Store {
         self.conn.execute(
             "INSERT INTO characters(id, data, updated_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at",
-            params![c.id, serde_json::to_string(&c)?, ts],
+            params![c.id, self.seal_json(&c)?, ts],
         )?;
         Ok(c)
     }
@@ -141,51 +331,48 @@ impl Store {
 
     // ---- chats ----
 
-    fn row_to_chat(r: &rusqlite::Row) -> rusqlite::Result<(Chat, String)> {
-        let scenario: String = r.get(3)?;
-        Ok((
-            Chat {
-                id: r.get(0)?,
-                character_id: r.get(1)?,
-                title: r.get(2)?,
-                scenario: Scenario::default(),
-                created_at: r.get(4)?,
-                updated_at: r.get(5)?,
-            },
-            scenario,
-        ))
+    fn chat_from_row(&self, row: (String, String, String, String, String, String)) -> Result<Chat> {
+        let (id, character_id, title, scenario, created_at, updated_at) = row;
+        Ok(Chat {
+            id,
+            character_id,
+            title: self.unseal(title)?,
+            scenario: self.unseal_json(scenario)?,
+            created_at,
+            updated_at,
+        })
     }
 
-    pub fn list_chats(&self, character_id: &str) -> Result<Vec<Chat>> {
-        let mut st = self.conn.prepare(
-            "SELECT id, character_id, title, scenario, created_at, updated_at FROM chats
-             WHERE character_id = ?1 ORDER BY updated_at DESC",
-        )?;
-        let rows = st.query_map([character_id], Self::row_to_chat)?;
+    fn chat_rows(&self, sql: &str, arg: &str) -> Result<Vec<Chat>> {
+        self.ensure_open()?;
+        let mut st = self.conn.prepare(sql)?;
+        let rows = st.query_map([arg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?;
         let mut out = Vec::new();
         for row in rows {
-            let (mut chat, sc) = row?;
-            chat.scenario = serde_json::from_str(&sc)?;
-            out.push(chat);
+            out.push(self.chat_from_row(row?)?);
         }
         Ok(out)
     }
 
+    pub fn list_chats(&self, character_id: &str) -> Result<Vec<Chat>> {
+        self.chat_rows(
+            "SELECT id, character_id, title, scenario, created_at, updated_at FROM chats
+             WHERE character_id = ?1 ORDER BY updated_at DESC",
+            character_id,
+        )
+    }
+
     pub fn get_chat(&self, id: &str) -> Result<Chat> {
-        let row = self
-            .conn
-            .query_row(
-                "SELECT id, character_id, title, scenario, created_at, updated_at FROM chats WHERE id = ?1",
-                [id],
-                Self::row_to_chat,
-            )
-            .optional()?;
-        let (mut chat, sc) = row.ok_or_else(|| Error::NotFound(format!("chat {id}")))?;
-        chat.scenario = serde_json::from_str(&sc)?;
-        Ok(chat)
+        self.chat_rows(
+            "SELECT id, character_id, title, scenario, created_at, updated_at FROM chats WHERE id = ?1",
+            id,
+        )?
+        .pop()
+        .ok_or_else(|| Error::NotFound(format!("chat {id}")))
     }
 
     pub fn create_chat(&self, character_id: &str, title: &str, scenario: &Scenario) -> Result<Chat> {
+        self.ensure_open()?;
         let ts = now();
         let chat = Chat {
             id: new_id(),
@@ -197,15 +384,16 @@ impl Store {
         };
         self.conn.execute(
             "INSERT INTO chats(id, character_id, title, scenario, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![chat.id, chat.character_id, chat.title, serde_json::to_string(&chat.scenario)?, chat.created_at, chat.updated_at],
+            params![chat.id, chat.character_id, self.seal(&chat.title), self.seal_json(&chat.scenario)?, chat.created_at, chat.updated_at],
         )?;
         Ok(chat)
     }
 
     pub fn update_chat(&self, id: &str, title: &str, scenario: &Scenario) -> Result<()> {
+        self.ensure_open()?;
         self.conn.execute(
             "UPDATE chats SET title = ?2, scenario = ?3, updated_at = ?4 WHERE id = ?1",
-            params![id, title, serde_json::to_string(scenario)?, now()],
+            params![id, self.seal(title), self.seal_json(scenario)?, now()],
         )?;
         Ok(())
     }
@@ -223,6 +411,7 @@ impl Store {
     // ---- messages ----
 
     pub fn list_messages(&self, chat_id: &str) -> Result<Vec<Message>> {
+        self.ensure_open()?;
         let mut st = self.conn.prepare(
             "SELECT id, chat_id, role, variants, active, created_at FROM messages WHERE chat_id = ?1 ORDER BY seq",
         )?;
@@ -243,7 +432,7 @@ impl Store {
                 id,
                 chat_id,
                 role: Role::parse(&role),
-                variants: serde_json::from_str(&variants)?,
+                variants: self.unseal_json(variants)?,
                 active: active.max(0) as usize,
                 created_at,
             });
@@ -252,6 +441,7 @@ impl Store {
     }
 
     pub fn add_message(&self, chat_id: &str, role: Role, text: &str) -> Result<Message> {
+        self.ensure_open()?;
         let seq: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE chat_id = ?1",
             [chat_id],
@@ -267,22 +457,10 @@ impl Store {
         };
         self.conn.execute(
             "INSERT INTO messages(id, chat_id, seq, role, variants, active, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
-            params![m.id, chat_id, seq, role.as_str(), serde_json::to_string(&m.variants)?, m.created_at],
+            params![m.id, chat_id, seq, role.as_str(), self.seal_json(&m.variants)?, m.created_at],
         )?;
         self.touch_chat(chat_id)?;
         Ok(m)
-    }
-
-    fn get_message(&self, id: &str) -> Result<Message> {
-        let chat_id: String = self
-            .conn
-            .query_row("SELECT chat_id FROM messages WHERE id = ?1", [id], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| Error::NotFound(format!("message {id}")))?;
-        self.list_messages(&chat_id)?
-            .into_iter()
-            .find(|m| m.id == id)
-            .ok_or_else(|| Error::NotFound(format!("message {id}")))
     }
 
     /// The chat a message belongs to and its index in that chat.
@@ -300,10 +478,15 @@ impl Store {
         Ok((chat_id, index))
     }
 
+    pub fn get_message(&self, id: &str) -> Result<Message> {
+        let (chat_id, index) = self.message_position(id)?;
+        Ok(self.list_messages(&chat_id)?.swap_remove(index))
+    }
+
     fn write_variants(&self, m: &Message) -> Result<()> {
         self.conn.execute(
             "UPDATE messages SET variants = ?2, active = ?3 WHERE id = ?1",
-            params![m.id, serde_json::to_string(&m.variants)?, m.active as i64],
+            params![m.id, self.seal_json(&m.variants)?, m.active as i64],
         )?;
         Ok(())
     }
@@ -349,6 +532,10 @@ impl Store {
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("message {id}")))?;
         self.conn.execute("DELETE FROM messages WHERE chat_id = ?1 AND seq >= ?2", params![chat_id, seq])?;
+        // A summary that covered rewound messages is no longer true.
+        let remaining: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM messages WHERE chat_id = ?1", [&chat_id], |r| r.get(0))?;
+        self.conn.execute("DELETE FROM summaries WHERE chat_id = ?1 AND upto > ?2", params![chat_id, remaining])?;
         Ok(())
     }
 
@@ -358,8 +545,7 @@ impl Store {
         let src = self.get_chat(&msg.chat_id)?;
         let chat = self.create_chat(&src.character_id, &format!("{} (branch)", src.title), &src.scenario)?;
         for m in self.list_messages(&src.id)? {
-            let copy = self.add_message(&chat.id, m.role, "")?;
-            let mut copy = copy;
+            let mut copy = self.add_message(&chat.id, m.role, "")?;
             copy.variants = m.variants.clone();
             copy.active = m.active;
             self.write_variants(&copy)?;
@@ -372,54 +558,86 @@ impl Store {
 
     /// When the user last wrote to this character, across all chats.
     pub fn last_user_message_at(&self, character_id: &str) -> Result<Option<String>> {
-        Ok(self
+        Ok(self.conn.query_row(
+            "SELECT MAX(m.created_at) FROM messages m JOIN chats c ON c.id = m.chat_id
+             WHERE c.character_id = ?1 AND m.role = 'user'",
+            [character_id],
+            |r| r.get::<_, Option<String>>(0),
+        )?)
+    }
+
+    // ---- summaries ----
+
+    /// The rolling summary of a chat and how many messages it covers.
+    pub fn get_summary(&self, chat_id: &str) -> Result<Option<(usize, String)>> {
+        let row: Option<(i64, String)> = self
             .conn
-            .query_row(
-                "SELECT MAX(m.created_at) FROM messages m JOIN chats c ON c.id = m.chat_id
-                 WHERE c.character_id = ?1 AND m.role = 'user'",
-                [character_id],
-                |r| r.get::<_, Option<String>>(0),
-            )?)
+            .query_row("SELECT upto, text FROM summaries WHERE chat_id = ?1", [chat_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        match row {
+            Some((upto, text)) => Ok(Some((upto.max(0) as usize, self.unseal(text)?))),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_summary(&self, chat_id: &str, upto: usize, text: &str) -> Result<()> {
+        self.ensure_open()?;
+        self.conn.execute(
+            "INSERT INTO summaries(chat_id, upto, text) VALUES (?1, ?2, ?3)
+             ON CONFLICT(chat_id) DO UPDATE SET upto = excluded.upto, text = excluded.text",
+            params![chat_id, upto as i64, self.seal(text)],
+        )?;
+        Ok(())
     }
 
     // ---- memories ----
 
     pub fn list_memories(&self, character_id: &str) -> Result<Vec<Memory>> {
+        self.ensure_open()?;
         let mut st = self.conn.prepare(
-            "SELECT id, character_id, text, pinned, created_at FROM memories WHERE character_id = ?1
+            "SELECT id, character_id, text, category, pinned, created_at FROM memories WHERE character_id = ?1
              ORDER BY pinned DESC, created_at DESC",
         )?;
         let rows = st.query_map([character_id], |r| {
-            Ok(Memory {
-                id: r.get(0)?,
-                character_id: r.get(1)?,
-                text: r.get(2)?,
-                pinned: r.get::<_, i64>(3)? != 0,
-                created_at: r.get(4)?,
-            })
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, String>(5)?,
+            ))
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, character_id, text, category, pinned, created_at) = row?;
+            out.push(Memory { id, character_id, text: self.unseal(text)?, category, pinned: pinned != 0, created_at });
+        }
+        Ok(out)
     }
 
-    pub fn add_memory(&self, character_id: &str, text: &str, pinned: bool) -> Result<Memory> {
+    pub fn add_memory(&self, character_id: &str, text: &str, category: &str, pinned: bool) -> Result<Memory> {
+        self.ensure_open()?;
         let m = Memory {
             id: new_id(),
             character_id: character_id.into(),
             text: text.trim().into(),
+            category: category.trim().to_lowercase(),
             pinned,
             created_at: now(),
         };
         self.conn.execute(
-            "INSERT INTO memories(id, character_id, text, pinned, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![m.id, m.character_id, m.text, m.pinned as i64, m.created_at],
+            "INSERT INTO memories(id, character_id, text, category, pinned, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![m.id, m.character_id, self.seal(&m.text), m.category, m.pinned as i64, m.created_at],
         )?;
         Ok(m)
     }
 
-    pub fn update_memory(&self, id: &str, text: &str, pinned: bool) -> Result<()> {
+    pub fn update_memory(&self, id: &str, text: &str, category: &str, pinned: bool) -> Result<()> {
+        self.ensure_open()?;
         self.conn.execute(
-            "UPDATE memories SET text = ?2, pinned = ?3 WHERE id = ?1",
-            params![id, text.trim(), pinned as i64],
+            "UPDATE memories SET text = ?2, category = ?3, pinned = ?4 WHERE id = ?1",
+            params![id, self.seal(text.trim()), category.trim().to_lowercase(), pinned as i64],
         )?;
         Ok(())
     }
@@ -427,6 +645,56 @@ impl Store {
     pub fn delete_memory(&self, id: &str) -> Result<()> {
         self.conn.execute("DELETE FROM memories WHERE id = ?1", [id])?;
         Ok(())
+    }
+
+    // ---- feedback ----
+
+    /// Rates a reply; rating again replaces the earlier rating. Rating 0 removes it.
+    pub fn rate_message(&self, character_id: &str, message_id: &str, rating: i8, note: &str, reply: &str) -> Result<()> {
+        self.ensure_open()?;
+        if rating == 0 {
+            self.conn.execute("DELETE FROM feedback WHERE message_id = ?1", [message_id])?;
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO feedback(id, character_id, message_id, rating, note, reply, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(message_id) DO UPDATE SET rating = excluded.rating, note = excluded.note, reply = excluded.reply",
+            params![new_id(), character_id, message_id, rating.signum() as i64, self.seal(note.trim()), self.seal(reply), now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_feedback(&self, character_id: &str) -> Result<Vec<Feedback>> {
+        self.ensure_open()?;
+        let mut st = self.conn.prepare(
+            "SELECT id, character_id, message_id, rating, note, reply, created_at FROM feedback
+             WHERE character_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = st.query_map([character_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, character_id, message_id, rating, note, reply, created_at) = row?;
+            out.push(Feedback {
+                id,
+                character_id,
+                message_id,
+                rating: rating as i8,
+                note: self.unseal(note)?,
+                reply: self.unseal(reply)?,
+                created_at,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -459,22 +727,73 @@ mod tests {
         assert_eq!(reply.text(), "hey you");
         let branch = s.branch_chat(&reply.id).unwrap();
         assert_eq!(s.list_messages(&branch.id).unwrap().len(), 2);
+        s.set_summary(&chat.id, 2, "they said hi").unwrap();
         s.rewind_to(&reply.id).unwrap();
         assert_eq!(s.list_messages(&chat.id).unwrap().len(), 1);
+        assert!(s.get_summary(&chat.id).unwrap().is_none());
         assert!(s.last_user_message_at(&c.id).unwrap().is_some());
     }
 
     #[test]
-    fn memories_and_settings() {
+    fn memories_feedback_settings() {
         let s = Store::in_memory().unwrap();
         let c = mia(&s);
-        s.add_memory(&c.id, "User has a dog named Pixel", false).unwrap();
-        s.add_memory(&c.id, "Anniversary is June 3", true).unwrap();
+        s.add_memory(&c.id, "User has a dog named Pixel", "about you", false).unwrap();
+        s.add_memory(&c.id, "Anniversary is June 3", "relationship", true).unwrap();
         let m = s.list_memories(&c.id).unwrap();
         assert!(m[0].pinned);
+        s.rate_message(&c.id, "m1", 1, "", "great reply").unwrap();
+        s.rate_message(&c.id, "m1", -1, "too formal", "great reply").unwrap();
+        let f = s.list_feedback(&c.id).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].rating, -1);
         s.set_setting("k", &vec![1, 2]).unwrap();
         assert_eq!(s.get_setting::<Vec<i32>>("k").unwrap(), Some(vec![1, 2]));
         s.delete_character(&c.id).unwrap();
         assert!(s.list_memories(&c.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn vault_seals_and_locks() {
+        let dir = std::env::temp_dir().join(format!("ember-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ember.db");
+        {
+            let mut s = Store::open(&path).unwrap();
+            let c = mia(&s);
+            let chat = s.create_chat(&c.id, "Secret date", &Scenario::default()).unwrap();
+            s.add_message(&chat.id, Role::User, "my secret is safe").unwrap();
+            s.add_memory(&c.id, "loves rainy days", "", false).unwrap();
+            s.set_setting("profile", &"Leo").unwrap();
+            s.set_setting("app", &"visible").unwrap();
+            s.set_passphrase(None, "hunter22").unwrap();
+            // New writes are sealed too.
+            s.add_message(&chat.id, Role::Character, "written after").unwrap();
+        }
+        // Nothing private is readable in the file.
+        let raw = std::fs::read(&path).unwrap();
+        let wal = std::fs::read(dir.join("ember.db-wal")).unwrap_or_default();
+        for needle in ["my secret is safe", "Secret date", "loves rainy days", "Mia", "written after", "Leo"] {
+            let hit = |b: &[u8]| b.windows(needle.len()).any(|w| w == needle.as_bytes());
+            assert!(!hit(&raw) && !hit(&wal), "found {needle} in plain text");
+        }
+        let mut s = Store::open(&path).unwrap();
+        assert!(!s.vault_status().unlocked);
+        assert!(s.list_characters().is_err());
+        assert_eq!(s.get_setting::<String>("app").unwrap().as_deref(), Some("visible"));
+        assert!(s.unlock("wrong pass").is_err());
+        s.unlock("hunter22").unwrap();
+        let c = &s.list_characters().unwrap()[0];
+        let chat = &s.list_chats(&c.id).unwrap()[0];
+        assert_eq!(chat.title, "Secret date");
+        assert_eq!(s.list_messages(&chat.id).unwrap()[1].text(), "written after");
+        s.set_passphrase(Some("hunter22"), "new pass").unwrap();
+        s.lock();
+        assert!(s.unlock("hunter22").is_err());
+        s.unlock("new pass").unwrap();
+        s.disable_vault("new pass").unwrap();
+        let s2 = Store::open(&path).unwrap();
+        assert_eq!(s2.get_setting::<String>("profile").unwrap().as_deref(), Some("Leo"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

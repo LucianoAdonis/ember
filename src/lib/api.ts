@@ -5,12 +5,14 @@ import type {
   Character,
   Chat,
   EngineConfig,
+  Feedback,
   Memory,
   Message,
   Role,
   Scenario,
   StreamEvent,
   UserProfile,
+  VaultStatus,
 } from "./types";
 import { mockInvoke, mockListen } from "./mock";
 
@@ -36,6 +38,13 @@ export function onCharacterUpdated(cb: (id: string) => void): Promise<() => void
 }
 
 export const api = {
+  vaultStatus: () => call<VaultStatus>("vault_status"),
+  vaultUnlock: (passphrase: string) => call<void>("vault_unlock", { passphrase }),
+  vaultLock: () => call<void>("vault_lock"),
+  vaultSetPassphrase: (current: string | null, passphrase: string) =>
+    call<void>("vault_set_passphrase", { current, passphrase }),
+  vaultDisable: (passphrase: string) => call<void>("vault_disable", { passphrase }),
+
   getSettings: () => call<AppSettings>("get_settings"),
   saveSettings: (value: AppSettings) => call<void>("save_settings", { value }),
   getProfile: () => call<UserProfile>("get_profile"),
@@ -44,11 +53,17 @@ export const api = {
   listEngines: () => call<EngineConfig[]>("list_engines"),
   saveEngines: (value: EngineConfig[]) => call<void>("save_engines", { value }),
   enginePresets: () => call<EngineConfig[]>("engine_presets"),
+  cloudPresets: () => call<EngineConfig[]>("cloud_presets"),
   engineModels: (value: EngineConfig) => call<string[]>("engine_models", { value }),
 
   listCharacters: () => call<Character[]>("list_characters"),
   getCharacter: (id: string) => call<Character>("get_character", { id }),
   newCharacter: () => call<Character>("new_character"),
+  saveCharacterDefaults: (value: Character | null) => call<void>("save_character_defaults", { value }),
+  generateCharacter: (description: string, engineId: string | null) =>
+    call<Character>("generate_character", { description, engineId }),
+  refineCharacter: (character: Character, instruction: string) =>
+    call<Character>("refine_character", { character, instruction }),
   saveCharacter: (value: Character) => call<Character>("save_character", { value }),
   deleteCharacter: (id: string) => call<void>("delete_character", { id }),
   importCard: (bytes: number[], avatar: string | null) =>
@@ -79,13 +94,24 @@ export const api = {
   stopGeneration: () => call<void>("stop_generation"),
   suggestReplies: (chatId: string) => call<string[]>("suggest_replies", { chatId }),
 
+  getSummary: (chatId: string) => call<string | null>("get_summary", { chatId }),
+  setSummary: (chatId: string, text: string) => call<void>("set_summary", { chatId, text }),
+
+  rateMessage: (messageId: string, rating: number, note: string) =>
+    call<Character>("rate_message", { messageId, rating, note }),
+  listFeedback: (characterId: string) => call<Feedback[]>("list_feedback", { characterId }),
+  learnStyle: (characterId: string) => call<Character>("learn_style", { characterId }),
+  exportTrainingData: (characterId: string) => call<string>("export_training_data", { characterId }),
+
   listMemories: (characterId: string) => call<Memory[]>("list_memories", { characterId }),
-  addMemory: (characterId: string, text: string, pinned: boolean) =>
-    call<Memory>("add_memory", { characterId, text, pinned }),
-  updateMemory: (id: string, text: string, pinned: boolean) =>
-    call<void>("update_memory", { id, text, pinned }),
+  addMemory: (characterId: string, text: string, category: string, pinned: boolean) =>
+    call<Memory>("add_memory", { characterId, text, category, pinned }),
+  updateMemory: (id: string, text: string, category: string, pinned: boolean) =>
+    call<void>("update_memory", { id, text, category, pinned }),
   deleteMemory: (id: string) => call<void>("delete_memory", { id }),
 };
+
+export const isLocked = (e: unknown) => /vault is locked/i.test(errorText(e));
 
 export function errorText(e: unknown): string {
   if (typeof e === "string") return e;

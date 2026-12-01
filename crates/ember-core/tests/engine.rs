@@ -32,7 +32,42 @@ fn cfg(url: String) -> EngineConfig {
         base_url: url,
         api_key: String::new(),
         default_model: String::new(),
+        region: String::new(),
     }
+}
+
+fn claude(url: String) -> EngineConfig {
+    EngineConfig { kind: EngineKind::Anthropic, api_key: "test".into(), ..cfg(url) }
+}
+
+#[tokio::test]
+async fn messages_api_stream_skips_thinking() {
+    let sse = "event: message_start\ndata: {\"type\":\"message_start\"}\n\n\
+               event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n\
+               event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello \"}}\n\n\
+               event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"there\"}}\n\n\
+               event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let url = serve(sse, "text/event-stream").await;
+    let mut seen = String::new();
+    let out = engine::chat_stream(&claude(url), &[ChatMessage::new("user", "hi")], &ModelSettings::default(), |t| seen.push_str(t), || false)
+        .await
+        .unwrap();
+    assert_eq!(out, "Hello there");
+    assert_eq!(seen, "Hello there");
+}
+
+#[tokio::test]
+async fn messages_api_refusal_is_an_error() {
+    let sse = "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"}}\n\n";
+    let url = serve(sse, "text/event-stream").await;
+    let r = engine::chat_stream(&claude(url), &[ChatMessage::new("user", "hi")], &ModelSettings::default(), |_| {}, || false).await;
+    assert!(r.is_err());
+}
+
+#[tokio::test]
+async fn cloud_needs_key() {
+    let c = EngineConfig { api_key: String::new(), ..claude("http://127.0.0.1:9/v1".into()) };
+    assert!(engine::chat_once(&c, &[ChatMessage::new("user", "x")], &ModelSettings::default()).await.is_err());
 }
 
 #[tokio::test]

@@ -227,3 +227,41 @@ h3.section { margin: 22px 0 4px; font-size: 13px; text-transform: uppercase; let
   .chat-layout { grid-template-columns: 200px 1fr; }
   .side-panel { display: none; }
 }
+
+/* v0.2 */
+.row.wrap { flex-wrap: wrap; }
+.grow { flex: 1; }
+.chip-button { border-radius: 99px; font-size: 12.5px; padding: 4px 10px; background: transparent; color: var(--accent-2); border-color: var(--accent-soft); }
+.nav-item.lock { margin-top: 8px; color: var(--muted); }
+.refine { display: flex; gap: 8px; align-items: center; background: var(--accent-soft); border: 1px solid var(--accent-soft); border-radius: 10px; padding: 8px 10px; margin-bottom: 16px; }
+.refine-label { color: var(--accent-2); font-weight: 600; font-size: 13px; white-space: nowrap; }
+.refine input { background: var(--bg); }
+.custom-slider { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px 0; margin-bottom: 10px; }
+.custom-slider .slider { flex: 1; }
+.lore-entry { border: 1px solid var(--line); border-radius: 10px; padding: 12px 12px 4px; margin-bottom: 12px; }
+.lore-entry .row { justify-content: space-between; }
+.stat-row { display: flex; gap: 12px; align-items: center; margin: 12px 0; }
+.stat { background: var(--panel-2); border-radius: 8px; padding: 6px 12px; font-size: 13px; }
+.stat b { color: var(--accent-2); font-size: 16px; margin-right: 4px; }
+.example { display: grid; grid-template-columns: 1fr auto; gap: 6px; border-left: 2px solid var(--accent); padding: 4px 8px; margin: 6px 0; background: var(--panel-2); border-radius: 0 8px 8px 0; }
+.example pre { margin: 0; white-space: pre-wrap; font: inherit; font-size: 13px; }
+code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+.ideas { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.modal textarea { margin-top: 8px; }
+.msg-tools button.rated { color: var(--accent-2); }
+.note-row { display: flex; gap: 6px; align-items: center; min-width: 380px; }
+.note-row input { font-size: 13px; padding: 5px 8px; }
+.badge.cloud { background: rgba(95, 140, 255, 0.15); color: #8fb0ff; }
+.memory-panel { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.memory-panel .search { padding: 5px 8px; font-size: 13px; }
+.cat-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.cat-chips button { font-size: 11px; padding: 1px 8px; border-radius: 99px; background: transparent; color: var(--muted); }
+.cat-chips button.active { color: var(--accent-2); border-color: var(--accent); }
+.memory-text { cursor: text; }
+.memory-cat { display: block; font-size: 10.5px; color: var(--muted); font-style: normal; text-transform: uppercase; letter-spacing: 0.05em; }
+.memory-edit { display: flex; flex-direction: column; gap: 6px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.memory-add { display: grid; grid-template-columns: 1fr 100px; gap: 4px; }
+.memory-add input, .memory-add select { font-size: 12.5px; padding: 5px 6px; }
+.story { border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
+.story-head { text-align: left; padding: 4px 0; color: var(--text); }
+.story textarea { font-size: 12.5px; }

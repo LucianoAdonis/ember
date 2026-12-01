@@ -186,6 +186,8 @@ pub fn export_v2(c: &Character) -> Value {
     }
     let mut c_clean = c.clone();
     c_clean.avatar = None;
+    // Learned examples quote private chats; they stay home.
+    c_clean.learned = Default::default();
     json!({
         "spec": "chara_card_v2",
         "spec_version": "2.0",

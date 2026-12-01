@@ -8,6 +8,8 @@ export function blankCharacter(): Character {
     pronouns: "she/her",
     occupation: "",
     location: "",
+    species: "human",
+    world: "",
     avatar: null,
     tagline: "",
     appearance: {
@@ -32,6 +34,13 @@ export function blankCharacter(): Character {
       neediness: 30,
       curiosity: 65,
       verbosity: 45,
+      humor: 60,
+      intellect: 60,
+      energy: 55,
+      dominance: 50,
+      romanticism: 60,
+      patience: 60,
+      custom: [],
       traits: [],
       likes: [],
       dislikes: [],
@@ -58,6 +67,9 @@ export function blankCharacter(): Character {
       maxTokens: 400,
       contextTokens: 8192,
     },
+    consistency: { reminder: "", autoReminder: true, memorySlots: 12, summaries: true, recallWindow: 6 },
+    learned: { styleNotes: "", likedExamples: [], useLikedExamples: true },
+    lore: [],
     greetings: [],
     exampleDialogues: "",
     defaultScenario: "",
@@ -68,7 +80,7 @@ export function blankCharacter(): Character {
   };
 }
 
-type SliderKey = Exclude<keyof Personality, "traits" | "likes" | "dislikes">;
+type SliderKey = Exclude<keyof Personality, "traits" | "likes" | "dislikes" | "custom">;
 
 export const PERSONALITY_SLIDERS: { key: SliderKey; label: string; low: string; high: string }[] = [
   { key: "warmth", label: "Warmth", low: "Cool, guarded", high: "Affectionate" },
@@ -81,6 +93,21 @@ export const PERSONALITY_SLIDERS: { key: SliderKey; label: string; low: string; 
   { key: "neediness", label: "Neediness", low: "Independent", high: "Clingy" },
   { key: "curiosity", label: "Curiosity", low: "Self-focused", high: "Asks about you" },
   { key: "verbosity", label: "Talkativeness", low: "Few words", high: "Chatty" },
+  { key: "humor", label: "Humor", low: "Straight-faced", high: "Always joking" },
+  { key: "intellect", label: "Intellect", low: "Simple", high: "Deep thinker" },
+  { key: "energy", label: "Energy", low: "Calm, sleepy", high: "Bubbly" },
+  { key: "dominance", label: "Lead", low: "Follows your lead", high: "Takes charge" },
+  { key: "romanticism", label: "Romanticism", low: "Practical", high: "Hopeless romantic" },
+  { key: "patience", label: "Patience", low: "Hot-tempered", high: "Endlessly patient" },
+];
+
+export const CUSTOM_SLIDER_IDEAS = ["Devotion", "Mischief", "Spirituality", "Sass", "Protectiveness", "Elegance", "Wildness"];
+
+export const GENERATE_IDEAS = [
+  "A 29-year-old Chilean pastry chef in Valparaíso, sarcastic on the outside, secretly very sweet. Loves jazz and rainy mornings.",
+  "An elven ranger in her 300s who guards a forest border, proud and wary of humans, slowly warming up to the traveler she rescued.",
+  "A 34-year-old ship's engineer on a long-haul freighter in 2350, practical, funny, a little lonely, talks to the ship's cat.",
+  "A 26-year-old librarian who writes poetry at night, shy at first, very romantic once she trusts you.",
 ];
 
 export const SCENARIO_PRESETS: Scenario[] = [

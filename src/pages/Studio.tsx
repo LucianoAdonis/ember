@@ -3,8 +3,8 @@ import type { View } from "../App";
 import Avatar from "../components/Avatar";
 import { Area, Chips, NumberField, Select, Slider, Text } from "../components/Fields";
 import { api, errorText } from "../lib/api";
-import { blankCharacter, PERSONALITY_SLIDERS, STAGES } from "../lib/defaults";
-import type { Character, EngineConfig, Message } from "../lib/types";
+import { CUSTOM_SLIDER_IDEAS, PERSONALITY_SLIDERS, STAGES } from "../lib/defaults";
+import type { Character, EngineConfig, Feedback, Message } from "../lib/types";
 import { MIN_AGE } from "../lib/types";
 
 const TABS = [
@@ -16,6 +16,9 @@ const TABS = [
   "Relationship",
   "Content",
   "Greetings",
+  "Lore",
+  "Memory",
+  "Training",
   "Model",
 ] as const;
 type Tab = (typeof TABS)[number];
@@ -24,16 +27,19 @@ const cap = (s: string) => s[0].toUpperCase() + s.slice(1);
 
 export default function Studio({ id, draft, go }: { id?: string; draft?: Character; go: (v: View) => void }) {
   const [c, setC] = useState<Character | null>(draft ?? null);
-  const [tab, setTab] = useState<Tab>(draft && draft.age < MIN_AGE ? "Identity" : "Identity");
+  const [tab, setTab] = useState<Tab>("Identity");
   const [error, setError] = useState(draft && draft.age < MIN_AGE ? "This card doesn't say how old the character is. Set an adult age (18 or over) to save it." : "");
   const [saved, setSaved] = useState("");
   const [engines, setEngines] = useState<EngineConfig[]>([]);
   const [models, setModels] = useState<string[]>([]);
+  const [refineText, setRefineText] = useState("");
+  const [refining, setRefining] = useState(false);
+  const [undo, setUndo] = useState<Character | null>(null);
 
   useEffect(() => {
     if (draft) return;
     if (id) api.getCharacter(id).then(setC).catch((e) => setError(errorText(e)));
-    else setC(blankCharacter());
+    else api.newCharacter().then(setC);
   }, [id, draft]);
   useEffect(() => {
     api.listEngines().then(setEngines);
@@ -43,7 +49,7 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
 
   // Shallow-path updater: set("personality", {...}) style.
   const set = <K extends keyof Character>(k: K, v: Character[K]) => setC({ ...c, [k]: v });
-  const sub = <K extends "appearance" | "personality" | "speech" | "backstory" | "relationship" | "content" | "model">(
+  const sub = <K extends "appearance" | "personality" | "speech" | "backstory" | "relationship" | "content" | "model" | "consistency">(
     k: K,
     patch: Partial<Character[K]>,
   ) => setC({ ...c, [k]: { ...c[k], ...patch } });
@@ -79,6 +85,28 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
     go({ page: "characters" });
   }
 
+  async function refine() {
+    if (!refineText.trim() || refining) return;
+    setRefining(true);
+    setError("");
+    try {
+      const next = await api.refineCharacter(c!, refineText.trim());
+      setUndo(c);
+      setC(next);
+      setRefineText("");
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setRefining(false);
+    }
+  }
+
+  async function useAsDefaults() {
+    await api.saveCharacterDefaults(c!);
+    setSaved("New companions will start from these settings");
+    setTimeout(() => setSaved(""), 2500);
+  }
+
   function pickAvatar(file: File) {
     const r = new FileReader();
     r.onload = () => set("avatar", r.result as string);
@@ -110,6 +138,9 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
           {saved && <span className="saved">{saved}</span>}
           {c.id && <button onClick={() => go({ page: "chat", characterId: c.id })}>Chat</button>}
           <button onClick={exportCard}>Export card</button>
+          <button onClick={useAsDefaults} title="New companions start from this character's settings">
+            Use as defaults
+          </button>
           <button className="danger" onClick={remove}>
             Delete
           </button>
@@ -119,6 +150,30 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
         </div>
       </header>
       {error && <div className="error">{error}</div>}
+      <div className="refine">
+        <span className="refine-label">✦ Ask AI to change</span>
+        <input
+          value={refineText}
+          placeholder='e.g. "make her more playful and a little jealous, add a backstory about growing up by the sea"'
+          onChange={(e) => setRefineText(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && refine()}
+          disabled={refining}
+        />
+        <button className="primary" onClick={refine} disabled={refining || !refineText.trim()}>
+          {refining ? "Rewriting…" : "Apply"}
+        </button>
+        {undo && (
+          <button
+            className="ghost"
+            onClick={() => {
+              setC(undo);
+              setUndo(null);
+            }}
+          >
+            Undo
+          </button>
+        )}
+      </div>
 
       <div className="studio-body">
         <nav className="tabs">
@@ -159,9 +214,18 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
                 <Text label="Pronouns" value={c.pronouns} onChange={(v) => set("pronouns", v)} />
                 <Text label="Occupation" value={c.occupation} onChange={(v) => set("occupation", v)} placeholder="Pastry chef" />
                 <Text label="Lives in" value={c.location} onChange={(v) => set("location", v)} />
+                <Text label="Species" value={c.species} onChange={(v) => set("species", v)} placeholder="human, elf, android, vampire…" />
                 <Chips label="Tags" value={c.tags} onChange={(v) => set("tags", v)} />
               </div>
               <Text label="Tagline" value={c.tagline} onChange={(v) => set("tagline", v)} placeholder="One line shown on the character card" />
+              <Area
+                label="World"
+                rows={3}
+                value={c.world}
+                onChange={(v) => set("world", v)}
+                placeholder="Modern-day Valparaíso; or a kingdom where magic is outlawed; or a space station orbiting Titan in 2350"
+                hint="The setting the character lives in. Add places and factions under Lore."
+              />
             </>
           )}
 
@@ -202,6 +266,44 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
                     value={c.personality[s.key]}
                     onChange={(v) => sub("personality", { [s.key]: v })}
                   />
+                ))}
+              </div>
+              <h3 className="section">Your own sliders</h3>
+              <p className="muted small">Anything the built-in sliders don't cover. Name it, describe both ends, set the level.</p>
+              {c.personality.custom.map((cs, i) => {
+                const upd = (patch: Partial<typeof cs>) =>
+                  sub("personality", { custom: c.personality.custom.map((x, j) => (j === i ? { ...x, ...patch } : x)) });
+                return (
+                  <div key={i} className="custom-slider">
+                    <div className="three">
+                      <Text label="Name" value={cs.name} onChange={(v) => upd({ name: v })} />
+                      <Text label="At 0" value={cs.low} onChange={(v) => upd({ low: v })} />
+                      <Text label="At 100" value={cs.high} onChange={(v) => upd({ high: v })} />
+                    </div>
+                    <div className="row">
+                      <Slider label={cs.name || "Level"} value={cs.value} onChange={(v) => upd({ value: v })} low={cs.low} high={cs.high} />
+                      <button className="ghost x" onClick={() => sub("personality", { custom: c.personality.custom.filter((_, j) => j !== i) })}>
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+              <div className="row wrap">
+                <button
+                  className="ghost"
+                  onClick={() => sub("personality", { custom: [...c.personality.custom, { name: "", low: "", high: "", value: 50 }] })}
+                >
+                  + Add slider
+                </button>
+                {CUSTOM_SLIDER_IDEAS.filter((n) => !c.personality.custom.some((x) => x.name === n)).slice(0, 4).map((n) => (
+                  <button
+                    key={n}
+                    className="chip-button"
+                    onClick={() => sub("personality", { custom: [...c.personality.custom, { name: n, low: "", high: "", value: 70 }] })}
+                  >
+                    + {n}
+                  </button>
                 ))}
               </div>
               <Chips label="Traits" value={c.personality.traits} onChange={(v) => sub("personality", { traits: v })} placeholder="e.g. bakes when stressed" />
@@ -323,6 +425,84 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
               />
             </>
           )}
+
+          {tab === "Lore" && (
+            <>
+              <p className="muted small">
+                Places, people, factions, rules of the world, shared history. An entry is added to the prompt only when one of its
+                keywords comes up in the chat, so you can write as much as you like without slowing every reply. Mark the essentials
+                as "always".
+              </p>
+              {c.lore.map((e, i) => {
+                const upd = (patch: Partial<typeof e>) => set("lore", c.lore.map((x, j) => (j === i ? { ...x, ...patch } : x)));
+                return (
+                  <div key={i} className="lore-entry">
+                    <div className="two">
+                      <Text label="Title" value={e.title} onChange={(v) => upd({ title: v })} />
+                      <Chips label="Keywords" value={e.keys} onChange={(v) => upd({ keys: v })} placeholder="bakery, Le Petit Four" />
+                    </div>
+                    <Area label="Entry" rows={3} value={e.text} onChange={(v) => upd({ text: v })} />
+                    <div className="row">
+                      <label className="check">
+                        <input type="checkbox" checked={e.always} onChange={(ev) => upd({ always: ev.target.checked })} />
+                        Always include
+                      </label>
+                      <button className="ghost danger" onClick={() => set("lore", c.lore.filter((_, j) => j !== i))}>
+                        Remove
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+              <button onClick={() => set("lore", [...c.lore, { title: "", keys: [], text: "", always: false }])}>+ Add entry</button>
+            </>
+          )}
+
+          {tab === "Memory" && (
+            <>
+              <p className="muted small">
+                How {c.name || "the character"} stays consistent over months. Memories themselves are in the chat's side panel.
+              </p>
+              <Slider
+                label="Memories per reply (besides pinned)"
+                min={0}
+                max={40}
+                value={c.consistency.memorySlots}
+                onChange={(v) => sub("consistency", { memorySlots: v })}
+                low="Fewer, faster"
+                high="More, remembers more"
+              />
+              <Slider
+                label="Messages scanned for memory and lore keywords"
+                min={1}
+                max={20}
+                value={c.consistency.recallWindow}
+                onChange={(v) => sub("consistency", { recallWindow: v })}
+              />
+              <label className="check">
+                <input type="checkbox" checked={c.consistency.summaries} onChange={(e) => sub("consistency", { summaries: e.target.checked })} />
+                Summarize old messages that no longer fit, so long chats aren't forgotten
+              </label>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={c.consistency.autoReminder}
+                  onChange={(e) => sub("consistency", { autoReminder: e.target.checked })}
+                />
+                Remind the model who {c.name || "they"} are right before every reply (keeps small models in character)
+              </label>
+              <Area
+                label="Personal reminder"
+                rows={3}
+                value={c.consistency.reminder}
+                onChange={(v) => sub("consistency", { reminder: v })}
+                placeholder="Always calls me 'mi amor'. Never breaks character. Keeps replies short unless I ask for more."
+                hint="Repeated right before every reply. The strongest lever for consistency."
+              />
+            </>
+          )}
+
+          {tab === "Training" && <Training character={c} onChange={setC} />}
 
           {tab === "Model" && (
             <>
@@ -452,5 +632,100 @@ function Preview({ character }: { character: Character }) {
         </button>
       </div>
     </aside>
+  );
+}
+
+/** What the character learned from your ratings, and the dataset export for fine-tuning. */
+function Training({ character: c, onChange }: { character: Character; onChange: (c: Character) => void }) {
+  const [feedback, setFeedback] = useState<Feedback[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+
+  useEffect(() => {
+    if (c.id) api.listFeedback(c.id).then(setFeedback).catch(() => {});
+  }, [c.id]);
+
+  if (!c.id) return <p className="muted">Save the character first, then rate replies in chat to train it.</p>;
+  const up = feedback.filter((f) => f.rating > 0).length;
+  const down = feedback.length - up;
+
+  async function learn() {
+    setBusy(true);
+    setError("");
+    try {
+      onChange(await api.learnStyle(c.id));
+      setNote("Style notes updated from your ratings. Save to keep any edits.");
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function exportData() {
+    setError("");
+    try {
+      const jsonl = await api.exportTrainingData(c.id);
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([jsonl], { type: "application/jsonl" }));
+      a.download = `${c.name.replace(/[^\w-]+/g, "_")}.train.jsonl`;
+      a.click();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+
+  const learned = c.learned;
+  const setLearned = (patch: Partial<typeof learned>) => onChange({ ...c, learned: { ...learned, ...patch } });
+  return (
+    <>
+      <p className="muted small">
+        Rate replies in chat with 👍 or 👎 (add a note like "too formal" or "more teasing"). Ember turns that into style rules and
+        keeps your favorite replies as examples of the voice you like.
+      </p>
+      <div className="stat-row">
+        <div className="stat">
+          <b>{up}</b> liked
+        </div>
+        <div className="stat">
+          <b>{down}</b> disliked
+        </div>
+        <div className="stat">
+          <b>{learned.likedExamples.length}</b> examples kept
+        </div>
+        <button className="primary" onClick={learn} disabled={busy}>
+          {busy ? "Learning…" : "Learn from ratings"}
+        </button>
+      </div>
+      {note && <div className="ok small">{note}</div>}
+      {error && <div className="error small">{error}</div>}
+      <Area
+        label="Learned style notes"
+        rows={6}
+        value={learned.styleNotes}
+        onChange={(v) => setLearned({ styleNotes: v })}
+        hint="Written by 'Learn from ratings'; edit freely. Sent with every reply."
+      />
+      <label className="check">
+        <input type="checkbox" checked={learned.useLikedExamples} onChange={(e) => setLearned({ useLikedExamples: e.target.checked })} />
+        Use liked replies as voice examples
+      </label>
+      {learned.likedExamples.map((ex, i) => (
+        <div key={i} className="example">
+          <pre>{ex}</pre>
+          <button className="ghost x" onClick={() => setLearned({ likedExamples: learned.likedExamples.filter((_, j) => j !== i) })}>
+            ×
+          </button>
+        </div>
+      ))}
+      <h3 className="section">Fine-tune a model on {c.name.split(" ")[0]}</h3>
+      <p className="muted small">
+        Export every liked reply with its conversation as a JSONL chat dataset. It works with LoRA training in mlx-lm on a Mac
+        (<code>mlx_lm.lora --train --data &lt;folder&gt;</code>), Unsloth or Axolotl. Load the result in your engine and pick it
+        under Model. A few hundred liked replies make a noticeable difference.
+      </p>
+      <button onClick={exportData}>Export training data</button>
+    </>
   );
 }

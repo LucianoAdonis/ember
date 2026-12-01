@@ -93,7 +93,28 @@ pub struct Memory {
     pub id: String,
     pub character_id: String,
     pub text: String,
+    /// "about you", "relationship", "events", "preferences", or anything the user types.
+    #[serde(default)]
+    pub category: String,
+    /// Pinned memories are in every prompt.
     pub pinned: bool,
+    pub created_at: String,
+}
+
+pub const MEMORY_CATEGORIES: &[&str] = &["about you", "relationship", "events", "preferences", "promises"];
+
+/// A thumbs up or down on a character's reply, with an optional note.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Feedback {
+    pub id: String,
+    pub character_id: String,
+    pub message_id: String,
+    /// +1 or -1.
+    pub rating: i8,
+    pub note: String,
+    /// The rated reply's text at the time of rating.
+    pub reply: String,
     pub created_at: String,
 }
 
