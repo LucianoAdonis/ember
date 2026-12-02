@@ -4,7 +4,17 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Rebuilds an existing tag with this workflow, e.g. after a platform failed:
+  #   gh workflow run release.yml -f tag=v0.3.0 -f only=macos
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to build, like v0.3.0
+        required: true
+      only:
+        description: Build one platform only (macos, windows or linux); empty builds all
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -14,14 +24,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        platform: ${{ fromJSON(inputs.only == 'macos' && '["macos-latest"]' || inputs.only == 'windows' && '["windows-latest"]' || inputs.only == 'linux' && '["ubuntu-22.04"]' || '["macos-latest","windows-latest","ubuntu-22.04"]') }}
         include:
           - platform: macos-latest
             args: --target universal-apple-darwin
-          - platform: windows-latest
-            args: ""
-          - platform: ubuntu-22.04
-            args: ""
     runs-on: ${{ matrix.platform }}
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       # actions/checkout can't read SHA-256 repositories, so fetch with plain git.
       - name: Checkout
@@ -29,7 +38,7 @@ jobs:
         run: |
           git init --object-format=sha256 -q .
           git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
-          git fetch --depth 1 -q origin "${{ github.sha }}"
+          git fetch --depth 1 -q origin "refs/tags/$TAG"
           git checkout -q --detach FETCH_HEAD
       - uses: pnpm/action-setup@v4
         with:
@@ -48,14 +57,32 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       # macOS signing and notarization run only when the Apple secrets are set (docs/RELEASING.md).
-      - name: Apple notarization key
-        if: matrix.platform == 'macos-latest' && env.APPLE_API_PRIVATE_KEY != ''
+      # Tauri tries to sign whenever APPLE_CERTIFICATE exists, even empty, so export them only when set.
+      - name: Apple signing
+        if: matrix.platform == 'macos-latest'
+        shell: bash
         env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
         run: |
-          mkdir -p "$RUNNER_TEMP/apple"
-          printf '%s' "$APPLE_API_PRIVATE_KEY" > "$RUNNER_TEMP/apple/AuthKey.p8"
-          echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/apple/AuthKey.p8" >> "$GITHUB_ENV"
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            echo "No Apple secrets; the macOS build will be unsigned."
+            exit 0
+          fi
+          for v in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY; do
+            { echo "$v<<APPLE_EOF"; printenv "$v"; echo "APPLE_EOF"; } >> "$GITHUB_ENV"
+          done
+          if [ -n "$APPLE_API_PRIVATE_KEY" ]; then
+            mkdir -p "$RUNNER_TEMP/apple"
+            printf '%s' "$APPLE_API_PRIVATE_KEY" > "$RUNNER_TEMP/apple/AuthKey.p8"
+            { echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/apple/AuthKey.p8"
+              echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+              echo "APPLE_API_KEY=$APPLE_API_KEY"; } >> "$GITHUB_ENV"
+          fi
 
       - uses: tauri-apps/tauri-action@v0
         env:
@@ -63,16 +90,11 @@ jobs:
           # Signs the update packages; installed copies only accept updates signed with this key.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: Ember ${{ github.ref_name }}
+          tagName: ${{ env.TAG }}
+          releaseName: Ember ${{ env.TAG }}
           releaseBody: See CHANGELOG.md for what's new. Installed copies update from Settings, Updates.
           releaseDraft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(env.TAG, '-') }}
           includeUpdaterJson: true
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args || '' }}
