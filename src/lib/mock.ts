@@ -221,6 +221,14 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
       a.channel({ kind: "done", message: structuredClone(m) });
       return r(structuredClone(m));
     }
+    case "continue_reply": {
+      const m = messages.find((x) => x.id === a.messageId)!;
+      const more = "…and that's the rest of what I wanted to say.";
+      await stream(a.channel, more);
+      m.variants[m.active] = `${m.variants[m.active]} ${more}`;
+      a.channel({ kind: "done", message: structuredClone(m), truncated: false });
+      return r(structuredClone(m));
+    }
     case "preview_reply": {
       const text = `Hi, I'm ${a.character.name || "nameless"}. ${canned[0]}`;
       await stream(a.channel, text);

@@ -69,6 +69,7 @@ pub fn run() {
             commands::set_active_variant,
             commands::send_message,
             commands::regenerate,
+            commands::continue_reply,
             commands::stop_generation,
             commands::suggest_replies,
             commands::preview_reply,

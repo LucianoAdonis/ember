@@ -55,9 +55,18 @@ impl Default for AppSettings {
 #[derive(Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum StreamEvent {
-    Token { text: String },
-    Done { message: Message },
-    Error { message: String },
+    Token {
+        text: String,
+    },
+    Done {
+        message: Message,
+        /// The model hit its length limit; the reply can be continued.
+        #[serde(default)]
+        truncated: bool,
+    },
+    Error {
+        message: String,
+    },
 }
 
 // ---- vault ----
@@ -567,10 +576,12 @@ fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdRe
         &history,
         character.consistency.recall_window.max(1) as usize,
     );
-    let memories = prompt::select_memories(
+    // The two names appear everywhere, so they say nothing about relevance.
+    let memories = prompt::select_memories_for(
         &memories,
         &recent,
         character.consistency.memory_slots as usize,
+        &[character.name.as_str(), profile.name.as_str()],
     );
     let engine = engine_for(state, &character)?;
     // A summary only stands in for messages that no longer fit.
@@ -599,16 +610,32 @@ fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdRe
     })
 }
 
+/// Stop strings so the model doesn't write the user's side of the chat.
+fn stop_strings(user_name: &str) -> Vec<String> {
+    let mut v = vec![format!("\n{user_name}:"), "\n{{user}}:".to_string()];
+    if user_name != "User" {
+        v.push("\nUser:".into());
+    }
+    v
+}
+
 async fn stream_reply(
     state: &AppState,
     p: &Prepared,
     channel: &Channel<StreamEvent>,
-) -> CmdResult<String> {
+) -> CmdResult<engine::Streamed> {
     state.cancel.store(false, Ordering::SeqCst);
-    let text = engine::chat_stream(
+    let mut settings = p.character.model.clone();
+    let user = if p.user_name.is_empty() {
+        "User"
+    } else {
+        p.user_name.as_str()
+    };
+    settings.stop = stop_strings(user);
+    let out = engine::chat_stream_full(
         &p.engine,
         &p.messages,
-        &p.character.model,
+        &settings,
         |t| {
             let _ = channel.send(StreamEvent::Token {
                 text: t.to_string(),
@@ -618,13 +645,23 @@ async fn stream_reply(
     )
     .await
     .map_err(err)?;
+    let text = engine::trim_reply(&out.text, &p.character.name, &settings.stop);
     if text.is_empty() {
+        if state.cancel.load(Ordering::SeqCst) {
+            return Err(STOPPED.into());
+        }
         return Err(
             "The model returned an empty reply. Try regenerating or check the engine.".into(),
         );
     }
-    Ok(text)
+    Ok(engine::Streamed {
+        text,
+        truncated: out.truncated,
+    })
 }
+
+/// Returned when the user pressed Stop before any text arrived; the UI shows nothing for it.
+const STOPPED: &str = "Stopped.";
 
 /// Sends a user message (or a stage direction / narration) and streams the reply.
 #[tauri::command]
@@ -647,13 +684,14 @@ pub async fn send_message(
             .map_err(err)?;
     }
     let p = prepare(&state, &chat_id, None)?;
-    let reply = match stream_reply(&state, &p, &channel).await {
+    let out = match stream_reply(&state, &p, &channel).await {
         Ok(r) => r,
         Err(e) => {
             let _ = channel.send(StreamEvent::Error { message: e.clone() });
             return Err(e);
         }
     };
+    let reply = out.text;
     let msg = state
         .store
         .lock()
@@ -662,6 +700,7 @@ pub async fn send_message(
         .map_err(err)?;
     let _ = channel.send(StreamEvent::Done {
         message: msg.clone(),
+        truncated: out.truncated,
     });
     if p.character.consistency.summaries && p.dropped > p.summarized {
         spawn_summary(
@@ -694,7 +733,7 @@ pub async fn regenerate(
         .message_position(&message_id)
         .map_err(err)?;
     let p = prepare(&state, &chat_id, Some(index))?;
-    let reply = match stream_reply(&state, &p, &channel).await {
+    let out = match stream_reply(&state, &p, &channel).await {
         Ok(r) => r,
         Err(e) => {
             let _ = channel.send(StreamEvent::Error { message: e.clone() });
@@ -705,10 +744,63 @@ pub async fn regenerate(
         .store
         .lock()
         .unwrap()
-        .add_variant(&message_id, &reply)
+        .add_variant(&message_id, &out.text)
         .map_err(err)?;
     let _ = channel.send(StreamEvent::Done {
         message: msg.clone(),
+        truncated: out.truncated,
+    });
+    Ok(msg)
+}
+
+/// Continues a character reply that was cut off, appending to the shown version.
+#[tauri::command]
+pub async fn continue_reply(
+    state: State<'_, AppState>,
+    message_id: String,
+    channel: Channel<StreamEvent>,
+) -> CmdResult<Message> {
+    let (chat_id, index) = state
+        .store
+        .lock()
+        .unwrap()
+        .message_position(&message_id)
+        .map_err(err)?;
+    let mut p = prepare(&state, &chat_id, Some(index + 1))?;
+    let current = state
+        .store
+        .lock()
+        .unwrap()
+        .get_message(&message_id)
+        .map_err(err)?;
+    let so_far = current.text().to_string();
+    p.messages.push(ChatMessage::new(
+        "system",
+        "[Your last message was cut off. Continue it exactly where it stopped, without repeating anything.]",
+    ));
+    let out = match stream_reply(&state, &p, &channel).await {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = channel.send(StreamEvent::Error { message: e.clone() });
+            return Err(e);
+        }
+    };
+    let joiner = if so_far.ends_with(char::is_whitespace)
+        || out.text.starts_with(['.', ',', '!', '?', ';', ':'])
+    {
+        ""
+    } else {
+        " "
+    };
+    let msg = state
+        .store
+        .lock()
+        .unwrap()
+        .edit_message(&message_id, &format!("{so_far}{joiner}{}", out.text))
+        .map_err(err)?;
+    let _ = channel.send(StreamEvent::Done {
+        message: msg.clone(),
+        truncated: out.truncated,
     });
     Ok(msg)
 }
@@ -761,8 +853,8 @@ pub async fn preview_reply(
         summarized: 0,
         user_name: String::new(),
     };
-    let text = stream_reply(&state, &p, &channel).await?;
-    Ok(text)
+    let out = stream_reply(&state, &p, &channel).await?;
+    Ok(out.text)
 }
 
 #[tauri::command]
@@ -790,10 +882,23 @@ pub async fn suggest_replies(
 /// After a reply, asks the model how the character's feelings moved and what to remember.
 fn spawn_reflection(app: AppHandle, p: Prepared, user_text: String, reply: String) {
     tauri::async_runtime::spawn(async move {
-        let req = prompt::reflection_request(&p.character, &user_text, &reply);
+        // The memories closest to this exchange, so the model can correct instead of duplicate.
+        let known: Vec<Memory> = {
+            let state = app.state::<AppState>();
+            let store = state.store.lock().unwrap();
+            let all = store.list_memories(&p.character.id).unwrap_or_default();
+            let unpinned: Vec<Memory> = all.into_iter().filter(|m| !m.pinned).collect();
+            prompt::select_memories_for(
+                &unpinned,
+                &format!("{user_text}\n{reply}"),
+                8,
+                &[p.character.name.as_str(), p.user_name.as_str()],
+            )
+        };
+        let req = prompt::reflection_request_with(&p.character, &user_text, &reply, &known);
         let mut s = p.character.model.clone();
         s.temperature = 0.2;
-        s.max_tokens = 250;
+        s.max_tokens = 350;
         let Ok(text) = engine::chat_once(&p.engine, &req, &s).await else {
             return;
         };
@@ -807,9 +912,10 @@ fn spawn_reflection(app: AppHandle, p: Prepared, user_text: String, reply: Strin
         let Ok(mut c) = store.get_character(&p.character.id) else {
             return;
         };
+        // At most 4 points per exchange, whatever the model says.
         let step = |old: u8, new: Option<i64>| -> u8 {
             match new {
-                Some(n) => (n.clamp(old as i64 - 5, old as i64 + 5)).clamp(0, 100) as u8,
+                Some(n) => (n.clamp(old as i64 - 4, old as i64 + 4)).clamp(0, 100) as u8,
                 None => old,
             }
         };
@@ -823,6 +929,13 @@ fn spawn_reflection(app: AppHandle, p: Prepared, user_text: String, reply: Strin
             c.relationship.mood = m.trim().to_lowercase();
         }
         let _ = store.save_character(c.clone());
+        for (i, text) in r.updates(known.len()) {
+            let m = &known[i];
+            let _ = store.update_memory(&m.id, &text, &m.category, m.pinned);
+        }
+        for i in r.forgets(known.len()) {
+            let _ = store.delete_memory(&known[i].id);
+        }
         let existing: Vec<String> = store
             .list_memories(&c.id)
             .unwrap_or_default()

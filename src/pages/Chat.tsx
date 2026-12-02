@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import type { View } from "../App";
 import Avatar from "../components/Avatar";
@@ -16,6 +16,9 @@ const MODE_HINT: Record<Mode, string> = {
 };
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** How many messages render at first; older ones load on demand. */
+const PAGE = 120;
+const STOPPED = "Stopped.";
 
 function bubbles(text: string): string[] {
   const parts = text.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
@@ -40,8 +43,12 @@ export default function ChatPage({
   const [memoryTick, setMemoryTick] = useState(0);
   const [ratings, setRatings] = useState<Record<string, number>>({});
   const [noting, setNoting] = useState<{ id: string; text: string } | null>(null);
-  const [input, setInput] = useState("");
   const [mode, setMode] = useState<Mode>("user");
+  const [cutOff, setCutOff] = useState<string | null>(null);
+  const [limit, setLimit] = useState(PAGE);
+  const [atBottom, setAtBottom] = useState(true);
+  const [unseen, setUnseen] = useState(false);
+  const [sideOpen, setSideOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [typing, setTyping] = useState(false);
   const [live, setLive] = useState("");
@@ -51,7 +58,9 @@ export default function ChatPage({
   const [picking, setPicking] = useState(false);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const atBottomRef = useRef(true);
+  const focusComposer = useRef<() => void>(() => {});
 
   const chat = chats.find((c) => c.id === chatId);
 
@@ -80,13 +89,53 @@ export default function ChatPage({
   useEffect(() => {
     setSuggestions([]);
     setError("");
+    setCutOff(null);
+    setLimit(PAGE);
+    atBottomRef.current = true;
+    setAtBottom(true);
     if (chatId) api.listMessages(chatId).then(setMessages);
     else setMessages([]);
   }, [chatId]);
 
+  // Follow new text only while the user is at the bottom; reading history is never interrupted.
+  useLayoutEffect(() => {
+    if (atBottomRef.current) {
+      endRef.current?.scrollIntoView({ block: "end" });
+      setUnseen(false);
+    } else {
+      setUnseen(true);
+    }
+  }, [messages.length, live, typing, reveal, suggestions]);
+
+  function onScroll() {
+    const el = listRef.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    atBottomRef.current = near;
+    setAtBottom(near);
+    if (near) setUnseen(false);
+  }
+
+  function jumpToEnd() {
+    atBottomRef.current = true;
+    setAtBottom(true);
+    setUnseen(false);
+    endRef.current?.scrollIntoView({ block: "end", behavior: "smooth" });
+  }
+
+  // Esc stops a reply that is being written.
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: "end" });
-  }, [messages, live, typing, reveal, suggestions]);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && busy) api.stopGeneration();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [busy]);
+
+  const showError = (e: unknown) => {
+    const t = errorText(e);
+    if (t !== STOPPED) setError(t);
+  };
 
   async function startChat(title: string, scenario: Scenario, greeting: number | null) {
     const c = await api.createChat(characterId, title, scenario, greeting);
@@ -125,11 +174,12 @@ export default function ChatPage({
     }
   }
 
-  async function send(textArg?: string, roleArg?: Role) {
+  async function send(textArg: string, roleArg?: Role) {
     if (!chatId || busy) return;
-    const text = (textArg ?? input).trim();
+    const text = textArg.trim();
     const role = roleArg ?? mode;
-    setInput("");
+    atBottomRef.current = true;
+    setCutOff(null);
     setSuggestions([]);
     setError("");
     setBusy(true);
@@ -149,9 +199,12 @@ export default function ChatPage({
     }
     setTyping(delayed);
     try {
+      let truncated = false;
       const reply = await api.sendMessage(chatId, text, role, (e) => {
         if (e.kind === "token" && !delayed) setLive((s) => s + e.text);
+        if (e.kind === "done") truncated = !!e.truncated;
       });
+      if (truncated) setCutOff(reply.id);
       setLive("");
       const all = await api.listMessages(chatId);
       if (delayed) setReveal({ id: reply.id, count: 0 });
@@ -160,14 +213,14 @@ export default function ChatPage({
       await deliver(reply, startedAt);
       refreshSuggestions(chatId);
     } catch (e) {
-      setError(errorText(e));
+      showError(e);
       setMessages(await api.listMessages(chatId));
     } finally {
       setTyping(false);
       setLive("");
       setBusy(false);
       setMode("user");
-      inputRef.current?.focus();
+      focusComposer.current();
     }
   }
 
@@ -181,19 +234,49 @@ export default function ChatPage({
     setReveal({ id: m.id, count: 0 });
     setTyping(delayed);
     try {
+      let truncated = false;
       const out = await api.regenerate(m.id, (e) => {
         if (e.kind === "token" && !delayed) setLive((s) => s + e.text);
+        if (e.kind === "done") truncated = !!e.truncated;
       });
+      setCutOff(truncated ? out.id : null);
       setLive("");
       setMessages((list) => list.map((x) => (x.id === out.id ? out : x)));
       setTyping(false);
       await deliver(out, startedAt);
     } catch (e) {
-      setError(errorText(e));
+      showError(e);
       setReveal(null);
     } finally {
       setTyping(false);
       setLive("");
+      setBusy(false);
+    }
+  }
+
+  async function continueReply(m: Message) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setCutOff(null);
+    atBottomRef.current = true;
+    try {
+      let truncated = false;
+      let added = "";
+      const out = await api.continueReply(m.id, (e) => {
+        if (e.kind === "token") {
+          added += e.text;
+          const base = m.variants[m.active];
+          setMessages((list) => list.map((x) => (x.id === m.id ? { ...x, variants: x.variants.map((v, i) => (i === x.active ? `${base} ${added}` : v)) } : x)));
+        }
+        if (e.kind === "done") truncated = !!e.truncated;
+      });
+      setMessages((list) => list.map((x) => (x.id === out.id ? out : x)));
+      if (truncated) setCutOff(out.id);
+    } catch (e) {
+      showError(e);
+      setMessages(await api.listMessages(m.chatId));
+    } finally {
       setBusy(false);
     }
   }
@@ -238,18 +321,33 @@ export default function ChatPage({
     const next = ratings[m.id] === rating && !note ? 0 : rating;
     try {
       setCharacter(await api.rateMessage(m.id, next, note));
-      setRatings({ ...ratings, [m.id]: next });
+      setRatings((r) => ({ ...r, [m.id]: next }));
       setNoting(null);
     } catch (e) {
-      setError(errorText(e));
+      showError(e);
     }
   }
+
+  // Row callbacks go through a ref so memoized rows don't re-render on every keystroke or token.
+  const actions = useRef<RowActions>(null as unknown as RowActions);
+  actions.current = { swipe, regenerate, continueReply, rate, setNoting, setEditing, saveEdit, branch, rewind };
+  const stableActions = useRef<RowActions>({
+    swipe: (...a) => actions.current.swipe(...a),
+    regenerate: (...a) => actions.current.regenerate(...a),
+    continueReply: (...a) => actions.current.continueReply(...a),
+    rate: (...a) => actions.current.rate(...a),
+    setNoting: (...a) => actions.current.setNoting(...a),
+    setEditing: (...a) => actions.current.setEditing(...a),
+    saveEdit: () => actions.current.saveEdit(),
+    branch: (...a) => actions.current.branch(...a),
+    rewind: (...a) => actions.current.rewind(...a),
+  }).current;
 
   if (!character) return <div className="page" />;
   const lastCharIdx = messages.map((m) => m.role).lastIndexOf("character");
 
   return (
-    <div className="chat-layout">
+    <div className={`chat-layout ${sideOpen ? "side-open" : ""}`}>
       <aside className="chat-list">
         <button className="ghost" onClick={() => go({ page: "characters" })}>
           ← Characters
@@ -277,102 +375,38 @@ export default function ChatPage({
       </aside>
 
       <section className="chat-main">
+        <button className="ghost small panel-toggle" onClick={() => setSideOpen(!sideOpen)} aria-expanded={sideOpen}>
+          {sideOpen ? "Close" : "Memories & mood"}
+        </button>
         {chat && (chat.scenario.title || chat.scenario.setup) && (
           <div className="scene-bar">
             <strong>{chat.scenario.title || "Scene"}</strong>
             {[chat.scenario.location, chat.scenario.timeOfDay, chat.scenario.weather].filter(Boolean).join(" · ")}
           </div>
         )}
-        <div className="messages">
-          {messages.map((m, idx) => {
-            const isChar = m.role === "character";
-            const text = m.variants[m.active] ?? "";
-            const parts = isChar ? bubbles(text) : [text];
-            const shown = reveal && reveal.id === m.id ? parts.slice(0, reveal.count) : parts;
-            if (reveal && reveal.id === m.id && shown.length === 0) return null;
+        <div className="messages" ref={listRef} onScroll={onScroll}>
+          {messages.length > limit && (
+            <button className="ghost small show-earlier" onClick={() => setLimit((l) => l + PAGE)}>
+              Show earlier messages ({messages.length - limit} more)
+            </button>
+          )}
+          {messages.slice(Math.max(0, messages.length - limit)).map((m) => {
+            const idx = messages.indexOf(m);
             return (
-              <div key={m.id} className={`msg ${m.role}`}>
-                {isChar && <Avatar src={character.avatar} name={character.name} size={34} />}
-                <div className="msg-body">
-                  {editing?.id === m.id ? (
-                    <div className="edit">
-                      <textarea value={editing.text} rows={4} onChange={(e) => setEditing({ ...editing, text: e.target.value })} />
-                      <div className="row">
-                        <button className="primary" onClick={saveEdit}>
-                          Save
-                        </button>
-                        <button className="ghost" onClick={() => setEditing(null)}>
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    shown.map((p, i) => (
-                      <div key={i} className={`bubble ${m.role}`}>
-                        {m.role === "direction" && <span className="tag">Direction</span>}
-                        {m.role === "narrator" && <span className="tag">Narration</span>}
-                        <ReactMarkdown>{p}</ReactMarkdown>
-                      </div>
-                    ))
-                  )}
-                  {!m.id.startsWith("pending") && editing?.id !== m.id && (
-                    <div className="msg-tools">
-                      {isChar && m.variants.length > 1 && (
-                        <span className="swipe">
-                          <button onClick={() => swipe(m, -1)} disabled={m.active === 0}>
-                            ‹
-                          </button>
-                          {m.active + 1}/{m.variants.length}
-                          <button onClick={() => swipe(m, 1)}>›</button>
-                        </span>
-                      )}
-                      {isChar && idx === lastCharIdx && (
-                        <button onClick={() => regenerate(m)} disabled={busy}>
-                          Regenerate
-                        </button>
-                      )}
-                      {isChar && (
-                        <>
-                          <button
-                            className={ratings[m.id] === 1 ? "rated" : ""}
-                            title="More like this"
-                            onClick={() => rate(m, 1)}
-                          >
-                            👍
-                          </button>
-                          <button
-                            className={ratings[m.id] === -1 ? "rated" : ""}
-                            title="Less like this (add a note)"
-                            onClick={() => (ratings[m.id] === -1 ? rate(m, -1) : setNoting({ id: m.id, text: "" }))}
-                          >
-                            👎
-                          </button>
-                        </>
-                      )}
-                      <button onClick={() => setEditing({ id: m.id, text })}>Edit</button>
-                      <button onClick={() => branch(m)}>Branch</button>
-                      <button onClick={() => rewind(m)}>Rewind</button>
-                    </div>
-                  )}
-                  {noting?.id === m.id && (
-                    <div className="note-row">
-                      <input
-                        autoFocus
-                        placeholder="What was off? e.g. too formal, too long, out of character (optional)"
-                        value={noting.text}
-                        onChange={(e) => setNoting({ ...noting, text: e.target.value })}
-                        onKeyDown={(e) => e.key === "Enter" && rate(m, -1, noting.text)}
-                      />
-                      <button className="small" onClick={() => rate(m, -1, noting.text)}>
-                        Save
-                      </button>
-                      <button className="ghost small" onClick={() => setNoting(null)}>
-                        Cancel
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
+              <MessageRow
+                key={m.id}
+                m={m}
+                avatar={character.avatar}
+                name={character.name}
+                isLastChar={idx === lastCharIdx}
+                canContinue={cutOff === m.id}
+                busy={busy}
+                rating={ratings[m.id] ?? 0}
+                revealCount={reveal && reveal.id === m.id ? reveal.count : null}
+                editing={editing?.id === m.id ? editing.text : null}
+                noting={noting?.id === m.id ? noting.text : null}
+                actions={stableActions}
+              />
             );
           })}
           {busy && live && (
@@ -397,9 +431,23 @@ export default function ChatPage({
               </div>
             </div>
           )}
-          {error && <div className="error">{error}</div>}
+          {error && (
+            <div className="error">
+              {error}{" "}
+              {chatId && (
+                <button className="small" onClick={() => send("", "user")} disabled={busy}>
+                  Try again
+                </button>
+              )}
+            </div>
+          )}
           <div ref={endRef} />
         </div>
+        {!atBottom && unseen && (
+          <button className="new-pill" onClick={jumpToEnd}>
+            New message ↓
+          </button>
+        )}
 
         {suggestions.length > 0 && !busy && (
           <div className="suggestions">
@@ -411,41 +459,15 @@ export default function ChatPage({
           </div>
         )}
 
-        <div className="composer">
-          <div className="modes">
-            {(Object.keys(MODE_LABEL) as Mode[]).map((k) => (
-              <button key={k} className={mode === k ? "active" : ""} onClick={() => setMode(k)} title={MODE_HINT[k]}>
-                {MODE_LABEL[k]}
-              </button>
-            ))}
-          </div>
-          <textarea
-            ref={inputRef}
-            rows={2}
-            value={input}
-            disabled={!chatId}
-            placeholder={chatId ? MODE_HINT[mode] : "Start a chat first"}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                send();
-              }
-            }}
-          />
-          {busy ? (
-            <button onClick={() => api.stopGeneration()}>Stop</button>
-          ) : (
-            <div className="col">
-              <button className="primary" onClick={() => send()} disabled={!chatId}>
-                Send
-              </button>
-              <button className="ghost small" onClick={() => send("", "user")} disabled={!chatId} title="Let the character keep going">
-                Continue
-              </button>
-            </div>
-          )}
-        </div>
+        <Composer
+          chatId={chatId}
+          mode={mode}
+          setMode={setMode}
+          busy={busy}
+          onSend={(t) => send(t)}
+          onContinue={() => send("", "user")}
+          focusRef={focusComposer}
+        />
       </section>
 
       <aside className="side-panel">
@@ -515,6 +537,216 @@ function StoryPanel({ chatId, refreshKey }: { chatId?: string; refreshKey: numbe
             Save summary
           </button>
         </>
+      )}
+    </div>
+  );
+}
+
+type RowActions = {
+  swipe: (m: Message, dir: -1 | 1) => void;
+  regenerate: (m: Message) => void;
+  continueReply: (m: Message) => void;
+  rate: (m: Message, rating: number, note?: string) => void;
+  setNoting: (n: { id: string; text: string } | null) => void;
+  setEditing: (e: { id: string; text: string } | null) => void;
+  saveEdit: () => void;
+  branch: (m: Message) => void;
+  rewind: (m: Message) => void;
+};
+
+/** One message. Memoized: typing in the composer or a streaming reply doesn't re-render history. */
+const MessageRow = memo(function MessageRow({
+  m,
+  avatar,
+  name,
+  isLastChar,
+  canContinue,
+  busy,
+  rating,
+  revealCount,
+  editing,
+  noting,
+  actions,
+}: {
+  m: Message;
+  avatar: string | null | undefined;
+  name: string;
+  isLastChar: boolean;
+  canContinue: boolean;
+  busy: boolean;
+  rating: number;
+  revealCount: number | null;
+  editing: string | null;
+  noting: string | null;
+  actions: RowActions;
+}) {
+  const isChar = m.role === "character";
+  const text = m.variants[m.active] ?? "";
+  const parts = isChar ? bubbles(text) : [text];
+  const shown = revealCount !== null ? parts.slice(0, revealCount) : parts;
+  if (revealCount !== null && shown.length === 0) return null;
+  return (
+    <div className={`msg ${m.role}`}>
+      {isChar && <Avatar src={avatar ?? null} name={name} size={34} />}
+      <div className="msg-body">
+        {editing !== null ? (
+          <div className="edit">
+            <textarea
+              value={editing}
+              rows={4}
+              onChange={(e) => actions.setEditing({ id: m.id, text: e.target.value })}
+              onKeyDown={(e) => e.key === "Escape" && actions.setEditing(null)}
+            />
+            <div className="row">
+              <button className="primary" onClick={actions.saveEdit}>
+                Save
+              </button>
+              <button className="ghost" onClick={() => actions.setEditing(null)}>
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          shown.map((p, i) => (
+            <div key={i} className={`bubble ${m.role}`}>
+              {m.role === "direction" && <span className="tag">Direction</span>}
+              {m.role === "narrator" && <span className="tag">Narration</span>}
+              <ReactMarkdown components={{ a: ({ children }) => <span className="link-text">{children}</span> }}>{p}</ReactMarkdown>
+            </div>
+          ))
+        )}
+        {!m.id.startsWith("pending") && editing === null && (
+          <div className="msg-tools">
+            {isChar && m.variants.length > 1 && (
+              <span className="swipe">
+                <button onClick={() => actions.swipe(m, -1)} disabled={m.active === 0} aria-label="Previous version">
+                  ‹
+                </button>
+                {m.active + 1}/{m.variants.length}
+                <button onClick={() => actions.swipe(m, 1)} aria-label="Next version">
+                  ›
+                </button>
+              </span>
+            )}
+            {isChar && canContinue && (
+              <button className="primary small" onClick={() => actions.continueReply(m)} disabled={busy}>
+                Continue reply
+              </button>
+            )}
+            {isChar && isLastChar && (
+              <button onClick={() => actions.regenerate(m)} disabled={busy}>
+                Regenerate
+              </button>
+            )}
+            {isChar && (
+              <>
+                <button className={rating === 1 ? "rated" : ""} title="More like this" aria-label="More like this" onClick={() => actions.rate(m, 1)}>
+                  👍
+                </button>
+                <button
+                  className={rating === -1 ? "rated" : ""}
+                  title="Less like this (add a note)"
+                  aria-label="Less like this"
+                  onClick={() => (rating === -1 ? actions.rate(m, -1) : actions.setNoting({ id: m.id, text: "" }))}
+                >
+                  👎
+                </button>
+              </>
+            )}
+            <button onClick={() => actions.setEditing({ id: m.id, text })}>Edit</button>
+            <button onClick={() => actions.branch(m)}>Branch</button>
+            <button onClick={() => actions.rewind(m)}>Rewind</button>
+          </div>
+        )}
+        {noting !== null && (
+          <div className="note-row">
+            <input
+              autoFocus
+              placeholder="What was off? e.g. too formal, too long, out of character (optional)"
+              value={noting}
+              onChange={(e) => actions.setNoting({ id: m.id, text: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") actions.rate(m, -1, noting);
+                if (e.key === "Escape") actions.setNoting(null);
+              }}
+            />
+            <button className="small" onClick={() => actions.rate(m, -1, noting)}>
+              Save
+            </button>
+            <button className="ghost small" onClick={() => actions.setNoting(null)}>
+              Cancel
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+/** The message box. Keeps its own text so typing never re-renders the chat. */
+function Composer({
+  chatId,
+  mode,
+  setMode,
+  busy,
+  onSend,
+  onContinue,
+  focusRef,
+}: {
+  chatId?: string;
+  mode: Mode;
+  setMode: (m: Mode) => void;
+  busy: boolean;
+  onSend: (text: string) => void;
+  onContinue: () => void;
+  focusRef: React.MutableRefObject<() => void>;
+}) {
+  const [input, setInput] = useState("");
+  const ref = useRef<HTMLTextAreaElement>(null);
+  focusRef.current = () => ref.current?.focus();
+  const submit = () => {
+    if (busy) return;
+    const t = input;
+    setInput("");
+    onSend(t);
+  };
+  return (
+    <div className="composer">
+      <div className="modes">
+        {(Object.keys(MODE_LABEL) as Mode[]).map((k) => (
+          <button key={k} className={mode === k ? "active" : ""} onClick={() => setMode(k)} title={MODE_HINT[k]}>
+            {MODE_LABEL[k]}
+          </button>
+        ))}
+      </div>
+      <textarea
+        ref={ref}
+        rows={2}
+        value={input}
+        disabled={!chatId}
+        aria-label={MODE_HINT[mode]}
+        placeholder={chatId ? MODE_HINT[mode] : "Start a chat first"}
+        onChange={(e) => setInput(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            submit();
+          }
+        }}
+      />
+      {busy ? (
+        <button onClick={() => api.stopGeneration()} title="Stop (Esc)">
+          Stop
+        </button>
+      ) : (
+        <div className="col">
+          <button className="primary" onClick={submit} disabled={!chatId}>
+            Send
+          </button>
+          <button className="ghost small" onClick={onContinue} disabled={!chatId} title="Let the character keep going">
+            Continue
+          </button>
+        </div>
       )}
     </div>
   );

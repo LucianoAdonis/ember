@@ -9,7 +9,7 @@
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::character::{Character, MIN_CHARACTER_AGE};
+use crate::character::{Character, LoreEntry, TextingStyle, MIN_CHARACTER_AGE};
 use crate::error::{Error, Result};
 
 const PNG_SIG: &[u8] = &[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
@@ -70,11 +70,126 @@ fn png_card_json(bytes: &[u8]) -> Result<String> {
 }
 
 fn s(v: &Value, key: &str) -> String {
-    v.get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
+    clean_macros(v.get(key).and_then(Value::as_str).unwrap_or(""))
         .trim()
         .to_string()
+}
+
+/// Normalizes SillyTavern macros: `{{Char}}` → `{{char}}`, `{{random:a,b}}` → `a`,
+/// drops `{{original}}`, `{{// comments}}` and `<START>` separators.
+pub fn clean_macros(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("{{") {
+        out.push_str(&rest[..i]);
+        let Some(j) = rest[i..].find("}}") else {
+            out.push_str(&rest[i..]);
+            rest = "";
+            break;
+        };
+        let inner = &rest[i + 2..i + j];
+        let lower = inner.trim().to_lowercase();
+        match lower.as_str() {
+            "char" | "bot" => out.push_str("{{char}}"),
+            "user" | "persona" => out.push_str("{{user}}"),
+            "original" | "trim" | "newline" => {}
+            _ if lower.starts_with("random:")
+                || lower.starts_with("random::")
+                || lower.starts_with("pick:") =>
+            {
+                let opts = inner
+                    .splitn(2, ':')
+                    .nth(1)
+                    .unwrap_or("")
+                    .trim_start_matches(':');
+                let sep = if opts.contains("::") { "::" } else { "," };
+                out.push_str(opts.split(sep).next().unwrap_or("").trim());
+            }
+            _ if lower.starts_with("//") => {}
+            _ => out.push_str(&rest[i..i + j + 2]),
+        }
+        rest = &rest[i + j + 2..];
+    }
+    out.push_str(rest);
+    out.lines()
+        .filter(|l| !l.trim().eq_ignore_ascii_case("<start>"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// "he/him" or "she/her" from how the card refers to its character, else "they/them".
+fn guess_pronouns(text: &str) -> &'static str {
+    let words: Vec<String> = text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphabetic())
+        .map(str::to_string)
+        .collect();
+    let count = |set: &[&str]| words.iter().filter(|w| set.contains(&w.as_str())).count();
+    let he = count(&["he", "him", "his", "himself"]);
+    let she = count(&["she", "her", "hers", "herself"]);
+    if he > she * 2 && he >= 2 {
+        "he/him"
+    } else if she > he * 2 && she >= 2 {
+        "she/her"
+    } else if he == 0 && she == 0 {
+        "they/them"
+    } else if he > she {
+        "he/him"
+    } else {
+        "she/her"
+    }
+}
+
+/// Lorebook entries from a V2/V3 `character_book`.
+fn lorebook(d: &Value) -> Vec<LoreEntry> {
+    let Some(entries) = d
+        .pointer("/character_book/entries")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter(|e| e.get("enabled").and_then(Value::as_bool) != Some(false))
+        .filter_map(|e| {
+            let text = clean_macros(e.get("content").and_then(Value::as_str).unwrap_or(""))
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                return None;
+            }
+            let keys: Vec<String> = e
+                .get("keys")
+                .and_then(Value::as_array)
+                .map(|k| {
+                    k.iter()
+                        .filter_map(Value::as_str)
+                        .map(|k| k.trim().to_string())
+                        .filter(|k| !k.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let title = ["name", "comment"]
+                .iter()
+                .find_map(|k| {
+                    e.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                })
+                .map(str::to_string)
+                .or_else(|| keys.first().cloned())
+                .unwrap_or_else(|| "Entry".into());
+            let always =
+                e.get("constant").and_then(Value::as_bool).unwrap_or(false) || keys.is_empty();
+            Some(LoreEntry {
+                title,
+                keys,
+                text,
+                always,
+            })
+        })
+        .collect()
 }
 
 /// Finds the age card text states for its character: "24-year-old", "age: 24", "Mia, 24,".
@@ -133,11 +248,52 @@ pub fn import_value(v: &Value) -> Result<Imported> {
         );
     }
     c.greetings = greetings.into_iter().filter(|g| !g.is_empty()).collect();
-    let instructions: Vec<String> = [s(d, "system_prompt"), s(d, "post_history_instructions")]
+    let depth = d
+        .pointer("/extensions/depth_prompt/prompt")
+        .and_then(Value::as_str)
+        .map(clean_macros)
+        .unwrap_or_default();
+    let instructions: Vec<String> = [s(d, "system_prompt"), depth.trim().to_string()]
         .into_iter()
         .filter(|t| !t.is_empty())
         .collect();
     c.custom_instructions = instructions.join("\n\n");
+    // Post-history instructions belong right before the reply, which is the reminder's place.
+    c.consistency.reminder = s(d, "post_history_instructions");
+    c.lore = lorebook(d);
+    // The card's own text describes the personality; Ember's default sliders would add
+    // traits it never asked for ("warm, a little shy" on a stoic card). Neutral = silent.
+    let p = &mut c.personality;
+    for v in [
+        &mut p.warmth,
+        &mut p.playfulness,
+        &mut p.confidence,
+        &mut p.flirtiness,
+        &mut p.shyness,
+        &mut p.jealousy,
+        &mut p.sarcasm,
+        &mut p.neediness,
+        &mut p.curiosity,
+        &mut p.verbosity,
+        &mut p.humor,
+        &mut p.intellect,
+        &mut p.energy,
+        &mut p.dominance,
+        &mut p.romanticism,
+        &mut p.patience,
+    ] {
+        *v = 50;
+    }
+    // Cards are written for roleplay: actions in *asterisks* and longer replies.
+    c.speech.style = TextingStyle::Roleplay;
+    c.speech.emoji_use = 0;
+    c.species = String::new();
+    c.pronouns = guess_pronouns(&format!(
+        "{description}\n{personality}\n{}",
+        c.greetings.first().cloned().unwrap_or_default()
+    ))
+    .into();
+    c.creator = s(d, "creator");
     if let Some(tags) = d.get("tags").and_then(Value::as_array) {
         c.tags = tags
             .iter()
@@ -249,11 +405,23 @@ pub fn export_v2(c: &Character) -> Value {
             "mes_example": c.example_dialogues,
             "creator_notes": c.tagline,
             "system_prompt": c.custom_instructions,
-            "post_history_instructions": "",
+            "post_history_instructions": c.consistency.reminder,
             "alternate_greetings": c.greetings.iter().skip(1).collect::<Vec<_>>(),
             "tags": c.tags,
-            "creator": "",
+            "creator": c.creator,
             "character_version": "",
+            "character_book": {
+                "entries": c.lore.iter().enumerate().map(|(i, l)| json!({
+                    "id": i,
+                    "keys": l.keys,
+                    "content": l.text,
+                    "name": l.title,
+                    "comment": l.title,
+                    "constant": l.always,
+                    "enabled": true,
+                    "insertion_order": i,
+                })).collect::<Vec<_>>()
+            },
             "extensions": { "ember": { "character": c_clean } }
         }
     })
@@ -291,6 +459,33 @@ mod tests {
         assert!(import_value(&v).is_err());
         let v = json!({"spec":"chara_card_v2","data":{"name":"X","description":"x","extensions":{"ember":{"character":{"name":"X","age":30,"backstory":{"history":"She is 15 years old."}}}}}});
         assert!(import_value(&v).is_err());
+    }
+
+    #[test]
+    fn card_details_survive_import() {
+        let v = json!({"spec":"chara_card_v2","data":{
+        "name":"Kai","description":"Kai is a 34-year-old bodyguard. He is stoic and he guards {{User}}.",
+        "personality":"stoic, cold to strangers",
+        "first_mes":"*He nods.* {{random:Morning,Evening}}, {{user}}.\n<START>",
+        "post_history_instructions":"Write 2-4 paragraphs.",
+        "extensions":{"depth_prompt":{"prompt":"Kai never smiles.","depth":4}},
+        "character_book":{"entries":[
+            {"keys":["estate","manor"],"content":"The estate sits on a cliff.","enabled":true,"comment":"Estate"},
+            {"keys":[],"content":"Kai served in the army.","constant":true},
+            {"keys":["off"],"content":"disabled","enabled":false}
+        ]}}});
+        let c = import_value(&v).unwrap().character;
+        assert_eq!(c.lore.len(), 2);
+        assert_eq!(c.lore[0].title, "Estate");
+        assert!(c.lore[1].always);
+        assert_eq!(c.greetings[0], "*He nods.* Morning, {{user}}.");
+        assert!(c.backstory.history.contains("{{user}}"));
+        assert_eq!(c.pronouns, "he/him");
+        assert_eq!(c.consistency.reminder, "Write 2-4 paragraphs.");
+        assert!(c.custom_instructions.contains("never smiles"));
+        assert_eq!(c.personality.warmth, 50);
+        let back = import_value(&export_v2(&c)).unwrap().character;
+        assert_eq!(back.lore.len(), 2);
     }
 
     #[test]

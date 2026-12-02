@@ -145,3 +145,146 @@ async fn one_shot() {
     .unwrap();
     assert!(text.contains("replies"));
 }
+
+/// Serves a streaming response in separate writes, so chunk boundaries fall where the test says.
+async fn serve_chunks(parts: Vec<Vec<u8>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 65536];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+        for p in parts {
+            let _ = sock.write_all(&p).await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+fn delta(text: &str) -> String {
+    format!(
+        "data: {}\n\n",
+        serde_json::json!({"choices":[{"delta":{"content": text}}]})
+    )
+}
+
+#[tokio::test]
+async fn emoji_split_across_chunks_survives() {
+    let line = delta("hi 😀 there");
+    let bytes = line.as_bytes();
+    let cut = line.find('😀').unwrap() + 2; // in the middle of the 4-byte emoji
+    let url = serve_chunks(vec![
+        bytes[..cut].to_vec(),
+        bytes[cut..].to_vec(),
+        b"data: [DONE]\n\n".to_vec(),
+    ])
+    .await;
+    let out = engine::chat_stream(
+        &cfg(url),
+        &[ChatMessage::new("user", "hi")],
+        &ModelSettings::default(),
+        |_| {},
+        || false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, "hi 😀 there");
+}
+
+#[tokio::test]
+async fn last_line_without_newline_is_kept() {
+    let last = delta("end");
+    let url = serve_chunks(vec![
+        delta("the ").into_bytes(),
+        last.trim_end().as_bytes().to_vec(),
+    ])
+    .await;
+    let out = engine::chat_stream(
+        &cfg(url),
+        &[ChatMessage::new("user", "hi")],
+        &ModelSettings::default(),
+        |_| {},
+        || false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, "the end");
+}
+
+#[tokio::test]
+async fn error_mid_stream_is_an_error() {
+    let url = serve_chunks(vec![
+        delta("partial ").into_bytes(),
+        b"data: {\"error\":{\"message\":\"out of memory\"}}\n\n".to_vec(),
+    ])
+    .await;
+    let r = engine::chat_stream(
+        &cfg(url),
+        &[ChatMessage::new("user", "hi")],
+        &ModelSettings::default(),
+        |_| {},
+        || false,
+    )
+    .await;
+    assert!(r.unwrap_err().to_string().contains("out of memory"));
+}
+
+#[tokio::test]
+async fn length_limit_is_reported() {
+    let url = serve_chunks(vec![
+        delta("a long reply that").into_bytes(),
+        b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+            .to_vec(),
+    ])
+    .await;
+    let out = engine::chat_stream_full(
+        &cfg(url),
+        &[ChatMessage::new("user", "hi")],
+        &ModelSettings::default(),
+        |_| {},
+        || false,
+    )
+    .await
+    .unwrap();
+    assert!(out.truncated);
+    assert_eq!(out.text, "a long reply that");
+}
+
+#[tokio::test]
+async fn thinking_tags_never_reach_the_live_view() {
+    let url = serve_chunks(vec![
+        delta("<thin").into_bytes(),
+        delta("king>plan</thinking>").into_bytes(),
+        delta("Hello").into_bytes(),
+        b"data: [DONE]\n\n".to_vec(),
+    ])
+    .await;
+    let mut seen = String::new();
+    let out = engine::chat_stream(
+        &cfg(url),
+        &[ChatMessage::new("user", "hi")],
+        &ModelSettings::default(),
+        |t| seen.push_str(t),
+        || false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, "Hello");
+    assert_eq!(seen, "Hello");
+}
+
+#[test]
+fn trims_user_lines_and_name_prefix() {
+    let stops = vec!["\nLeo:".to_string()];
+    assert_eq!(
+        engine::trim_reply("Mia: hey you\nLeo: hi back", "Mia", &stops),
+        "hey you"
+    );
+}

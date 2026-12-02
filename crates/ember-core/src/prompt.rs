@@ -42,12 +42,217 @@ pub struct Built {
     pub dropped: usize,
 }
 
+/// Words too common to say anything about what a memory is about.
+const STOPWORDS: &[&str] = &[
+    "the",
+    "and",
+    "for",
+    "are",
+    "but",
+    "not",
+    "you",
+    "your",
+    "yours",
+    "all",
+    "any",
+    "can",
+    "had",
+    "her",
+    "hers",
+    "him",
+    "his",
+    "she",
+    "they",
+    "them",
+    "their",
+    "was",
+    "were",
+    "one",
+    "our",
+    "out",
+    "who",
+    "how",
+    "what",
+    "when",
+    "where",
+    "why",
+    "will",
+    "with",
+    "would",
+    "could",
+    "should",
+    "this",
+    "that",
+    "these",
+    "those",
+    "there",
+    "then",
+    "than",
+    "from",
+    "have",
+    "has",
+    "been",
+    "being",
+    "into",
+    "about",
+    "just",
+    "like",
+    "really",
+    "very",
+    "much",
+    "more",
+    "most",
+    "some",
+    "also",
+    "only",
+    "even",
+    "still",
+    "here",
+    "today",
+    "tonight",
+    "yesterday",
+    "tomorrow",
+    "now",
+    "did",
+    "does",
+    "doing",
+    "done",
+    "get",
+    "got",
+    "gets",
+    "going",
+    "gonna",
+    "want",
+    "wants",
+    "know",
+    "think",
+    "feel",
+    "feels",
+    "felt",
+    "said",
+    "says",
+    "say",
+    "tell",
+    "told",
+    "make",
+    "made",
+    "let",
+    "lets",
+    "too",
+    "yes",
+    "yeah",
+    "okay",
+    "well",
+    "its",
+    "it's",
+    "i'm",
+    "you're",
+    "don't",
+    "didn't",
+    "can't",
+    "that's",
+    "she's",
+    "he's",
+    "user",
+    "char",
+    "time",
+    "thing",
+    "things",
+    "something",
+    "anything",
+    "everything",
+    "always",
+    "never",
+    "maybe",
+    "little",
+    "lot",
+    "bit",
+    "good",
+    "great",
+    "nice",
+    "day",
+    "way",
+    "back",
+    "over",
+    "after",
+    "before",
+    "again",
+    "because",
+    "while",
+    "which",
+    "each",
+    "other",
+    "own",
+    "same",
+];
+
+/// Everyday synonyms, so "kitty" finds the memory about the cat.
+const SYNONYMS: &[(&str, &str)] = &[
+    ("kitty", "cat"),
+    ("kitten", "cat"),
+    ("puppy", "dog"),
+    ("doggo", "dog"),
+    ("pup", "dog"),
+    ("mom", "mother"),
+    ("mum", "mother"),
+    ("mama", "mother"),
+    ("dad", "father"),
+    ("papa", "father"),
+    ("job", "work"),
+    ("office", "work"),
+    ("boss", "work"),
+    ("shift", "work"),
+    ("career", "work"),
+    ("bday", "birthday"),
+    ("anniv", "anniversary"),
+    ("doc", "doctor"),
+    ("gf", "girlfriend"),
+    ("bf", "boyfriend"),
+    ("sis", "sister"),
+    ("bro", "brother"),
+];
+
+/// Reduces a word to a rough stem so "cats", "cat" and "allergic"/"allergy" can meet.
+fn stem(w: &str) -> String {
+    let w = SYNONYMS
+        .iter()
+        .find(|(k, _)| *k == w)
+        .map(|(_, v)| *v)
+        .unwrap_or(w);
+    let mut w = w.to_string();
+    for suf in [
+        "ingly", "ically", "ing", "edly", "ies", "ied", "ic", "ed", "es", "ly", "y", "s",
+    ] {
+        if w.len() > suf.len() + 2 && w.ends_with(suf) {
+            w.truncate(w.len() - suf.len());
+            break;
+        }
+    }
+    w
+}
+
+/// Content words of `text` as stems. Text without spaces (Japanese, Chinese) is split into
+/// two-character pieces so it can still match.
 fn words(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() > 3)
-        .map(str::to_string)
-        .collect()
+    let lower = text.to_lowercase();
+    let mut out = Vec::new();
+    for raw in lower.split(|c: char| !(c.is_alphanumeric() || c == '\'')) {
+        let raw = raw.trim_matches('\'');
+        if raw.is_empty() || STOPWORDS.contains(&raw) {
+            continue;
+        }
+        let chars: Vec<char> = raw.chars().collect();
+        if chars.iter().any(|c| (*c as u32) >= 0x2E80) {
+            for pair in chars.windows(2) {
+                out.push(pair.iter().collect());
+            }
+            continue;
+        }
+        if chars.len() >= 3 {
+            out.push(stem(raw));
+        }
+    }
+    out
 }
 
 /// Text of the last `n` messages, for keyword matching.
@@ -62,27 +267,78 @@ pub fn recent_text(history: &[Message], n: usize) -> String {
 /// Picks the memories for this turn: every pinned one, then the most relevant to
 /// what is being talked about, then the newest, up to `slots` unpinned ones.
 pub fn select_memories(all: &[Memory], recent: &str, slots: usize) -> Vec<Memory> {
-    let recent_words: std::collections::HashSet<String> = words(recent).into_iter().collect();
-    let mut pinned: Vec<Memory> = all.iter().filter(|m| m.pinned).cloned().collect();
-    let mut rest: Vec<(usize, usize, &Memory)> = all
+    select_memories_for(all, recent, slots, &[])
+}
+
+/// Like [`select_memories`], ignoring words that match everything (the two names).
+/// Rare shared words count more than common ones, so "allergy" beats "coffee".
+pub fn select_memories_for(
+    all: &[Memory],
+    recent: &str,
+    slots: usize,
+    ignore: &[&str],
+) -> Vec<Memory> {
+    use std::collections::{HashMap, HashSet};
+    let ignored: HashSet<String> = ignore.iter().flat_map(|n| words(n)).collect();
+    let recent_words: HashSet<String> = words(recent)
+        .into_iter()
+        .filter(|w| !ignored.contains(w))
+        .collect();
+    let memory_words: Vec<HashSet<String>> = all
         .iter()
-        .filter(|m| !m.pinned)
+        .map(|m| words(&m.text).into_iter().collect())
+        .collect();
+    let mut df: HashMap<&str, usize> = HashMap::new();
+    for ws in &memory_words {
+        for w in ws {
+            *df.entry(w.as_str()).or_default() += 1;
+        }
+    }
+    let n = all.len().max(1) as f64;
+    let mut pinned: Vec<Memory> = all.iter().filter(|m| m.pinned).cloned().collect();
+    let mut rest: Vec<(f64, usize, &Memory)> = all
+        .iter()
+        .zip(&memory_words)
         .enumerate()
-        .map(|(i, m)| {
-            (
-                words(&m.text)
-                    .iter()
-                    .filter(|w| recent_words.contains(*w))
-                    .count(),
-                i,
-                m,
-            )
+        .filter(|(_, (m, _))| !m.pinned)
+        .map(|(i, (m, ws))| {
+            let score: f64 = ws
+                .iter()
+                .filter(|w| recent_words.contains(*w))
+                .map(|w| (1.0 + n / *df.get(w.as_str()).unwrap_or(&1) as f64).ln())
+                .sum();
+            (score, i, m)
         })
         .collect();
-    // Most overlapping first; ties keep the store's newest-first order.
-    rest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Most relevant first; ties keep the store's newest-first order.
+    rest.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+    });
     pinned.extend(rest.into_iter().take(slots).map(|(_, _, m)| m.clone()));
     pinned
+}
+
+/// Does `key` appear in `text` as whole words ("elf" must not fire on "herself")?
+fn has_phrase(text: &str, key: &str) -> bool {
+    let key = key.trim().to_lowercase();
+    if key.is_empty() {
+        return false;
+    }
+    // Scripts without spaces can't use word boundaries.
+    if key.chars().any(|c| (c as u32) >= 0x2E80) {
+        return text.contains(&key);
+    }
+    text.match_indices(&key).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + key.len()..].chars().next();
+        let boundary = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+        // Allow simple plurals after the key: "cat" matches "cats".
+        let plural = text[i + key.len()..].starts_with('s')
+            && boundary(text[i + key.len() + 1..].chars().next());
+        boundary(before) && (boundary(after) || plural)
+    })
 }
 
 /// Lore entries that are always on or whose keywords appear in the recent text.
@@ -93,9 +349,13 @@ pub fn active_lore<'a>(c: &'a Character, recent: &str) -> Vec<&'a crate::charact
         .filter(|e| !e.text.trim().is_empty())
         .filter(|e| {
             e.always
-                || e.keys
-                    .iter()
-                    .any(|k| !k.trim().is_empty() && lower.contains(&k.trim().to_lowercase()))
+                || e.keys.iter().any(|k| {
+                    let k = k.trim();
+                    has_phrase(&lower, k)
+                        || (k.len() > 2
+                            && k.ends_with('y')
+                            && has_phrase(&lower, &format!("{}ies", &k[..k.len() - 1])))
+                })
         })
         .collect()
 }
@@ -226,7 +486,7 @@ pub fn system_prompt(input: &PromptInput) -> String {
         };
         traits.push(format!("{}: {}/100{ends}", cs.name.trim(), cs.value));
     }
-    traits.extend(p.traits.iter().cloned());
+    traits.extend(p.traits.iter().map(|t| substitute(t, c, u)));
     s.push_str("\n## Personality\n");
     if !traits.is_empty() {
         s.push_str(&format!("{}.\n", traits.join("; ")));
@@ -258,7 +518,8 @@ pub fn system_prompt(input: &PromptInput) -> String {
         } else {
             "Keep these to yourself for now; hint at them at most"
         };
-        s.push_str(&format!("Secrets ({note}): {}\n", b.secrets.join("; ")));
+        let secrets: Vec<String> = b.secrets.iter().map(|x| substitute(x, c, u)).collect();
+        s.push_str(&format!("Secrets ({note}): {}\n", secrets.join("; ")));
     }
 
     s.push_str("\n## Relationship with ");
@@ -312,7 +573,14 @@ pub fn system_prompt(input: &PromptInput) -> String {
     if !input.memories.is_empty() {
         s.push_str("\n## Things you remember\n");
         for m in input.memories {
-            s.push_str(&format!("- {}\n", m.text));
+            // The date a fact was noted keeps "tomorrow" or "this week" anchored in time.
+            let when = DateTime::parse_from_rfc3339(&m.created_at)
+                .ok()
+                .map(|t| t.with_timezone(&Local).format("%-d %b %Y").to_string());
+            match when {
+                Some(w) => s.push_str(&format!("- ({w}) {}\n", substitute(&m.text, c, u))),
+                None => s.push_str(&format!("- {}\n", substitute(&m.text, c, u))),
+            }
         }
     }
 
@@ -549,20 +817,46 @@ pub fn suggestions_request(c: &Character, recent: &[ChatMessage]) -> Vec<ChatMes
 }
 
 /// Asks the model to update affection, trust and mood, and to note lasting facts.
+/// `known` are the memories most related to this exchange, numbered, so the model can
+/// correct or retire one instead of adding a contradicting duplicate.
 pub fn reflection_request(c: &Character, user_text: &str, reply: &str) -> Vec<ChatMessage> {
+    reflection_request_with(c, user_text, reply, &[])
+}
+
+pub fn reflection_request_with(
+    c: &Character,
+    user_text: &str,
+    reply: &str,
+    known: &[Memory],
+) -> Vec<ChatMessage> {
     let r = &c.relationship;
+    let mut known_text = String::new();
+    for (i, m) in known.iter().enumerate() {
+        known_text.push_str(&format!("{}. {}\n", i + 1, m.text));
+    }
+    if known_text.is_empty() {
+        known_text = "(none)\n".into();
+    }
     vec![
         ChatMessage::new(
             "system",
             format!(
                 "You track the inner state of {name} in a story. Current affection {a}/100, trust {t}/100, mood \"{m}\". \
+                 Related things already remembered:\n{known_text}\
                  Read the latest exchange and answer with JSON only: \
-                 {{\"affection\":0-100,\"trust\":0-100,\"mood\":\"one or two words\",\"memories\":[{{\"text\":\"a lasting fact about the user or the relationship\",\"category\":\"about you|relationship|events|preferences|promises\"}}]}}. \
-                 Change numbers by at most 5 per exchange. Leave memories empty unless something new and lasting was said.",
+                 {{\"affection\":0-100,\"trust\":0-100,\"mood\":\"one or two words\",\
+                 \"memories\":[{{\"text\":\"a new lasting fact about the user or the relationship\",\"category\":\"about you|relationship|events|preferences|promises\"}}],\
+                 \"update\":[{{\"number\":1,\"text\":\"the corrected fact\"}}],\"forget\":[2]}}. \
+                 Small everyday exchanges move affection and trust by 0-2; only meaningful moments move them more, at most 5. \
+                 Leave memories empty unless something new and lasting was said; never repeat a remembered fact. \
+                 If the exchange changes a remembered fact (a new job, a move, a breakup), put it in update with that number. \
+                 Put a number in forget only when that fact is no longer true and nothing replaces it. \
+                 Write dates as dates (\"on 14 March\"), never as \"tomorrow\" or \"next week\". Today is {today}.",
                 name = c.name,
                 a = r.affection,
                 t = r.trust,
-                m = r.mood
+                m = r.mood,
+                today = Local::now().format("%A, %-d %B %Y"),
             ),
         ),
         ChatMessage::new("user", format!("User: {user_text}\n{}: {reply}", c.name)),
@@ -577,9 +871,39 @@ pub struct Reflection {
     pub mood: Option<String>,
     /// Either plain strings or `{text, category}` objects, depending on the model.
     pub memories: Vec<Value>,
+    /// Corrections to remembered facts: `{number, text}`, numbered as in the request.
+    pub update: Vec<Value>,
+    /// Numbers of remembered facts that are no longer true.
+    pub forget: Vec<Value>,
 }
 
 impl Reflection {
+    /// (index into the known list, corrected text) pairs.
+    pub fn updates(&self, known: usize) -> Vec<(usize, String)> {
+        self.update
+            .iter()
+            .filter_map(|u| {
+                let n = u
+                    .get("number")
+                    .and_then(|n| n.as_u64().or_else(|| n.as_str()?.trim().parse().ok()))?
+                    as usize;
+                let t = u.get("text")?.as_str()?.trim().to_string();
+                (n >= 1 && n <= known && t.chars().count() > 3).then(|| (n - 1, t))
+            })
+            .collect()
+    }
+
+    /// Indexes into the known list to delete.
+    pub fn forgets(&self, known: usize) -> Vec<usize> {
+        self.forget
+            .iter()
+            .filter_map(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
+            .map(|n| n as usize)
+            .filter(|n| *n >= 1 && *n <= known)
+            .map(|n| n - 1)
+            .collect()
+    }
+
     /// (text, category) pairs from whatever shape the model used.
     pub fn memory_items(&self) -> Vec<(String, String)> {
         self.memories
@@ -769,6 +1093,37 @@ mod tests {
     }
 
     #[test]
+    fn recall_uses_meaning_not_filler() {
+        let mem = |t: &str| Memory {
+            id: t.into(),
+            character_id: String::new(),
+            text: t.into(),
+            category: String::new(),
+            pinned: false,
+            created_at: String::new(),
+        };
+        let all = vec![
+            mem("Leo said today was about work again"),
+            mem("Leo talked about the weather today"),
+            mem("Leo has a cat named Pixel"),
+            mem("Leo is allergic to peanuts"),
+        ];
+        let pick = |q: &str| {
+            select_memories_for(&all, q, 1, &["Mia", "Leo"])[0]
+                .text
+                .clone()
+        };
+        assert_eq!(
+            pick("how's the kitty doing, Leo?"),
+            "Leo has a cat named Pixel"
+        );
+        assert_eq!(
+            pick("Leo, any food allergy I should know about today?"),
+            "Leo is allergic to peanuts"
+        );
+    }
+
+    #[test]
     fn knows_date_and_gap_inside_a_scene() {
         let mut c = Character {
             name: "Mia".into(),
@@ -875,6 +1230,13 @@ mod tests {
         ];
         assert_eq!(active_lore(&c, "see you at the Bakery").len(), 2);
         assert_eq!(active_lore(&c, "hello").len(), 1);
+        assert_eq!(
+            active_lore(&c, "she said it herself at the bakeries").len(),
+            2
+        );
+        c.lore[0].keys = vec!["elf".into()];
+        assert_eq!(active_lore(&c, "she did it herself").len(), 1);
+        assert_eq!(active_lore(&c, "the elves and the Elf").len(), 2);
     }
 
     #[test]

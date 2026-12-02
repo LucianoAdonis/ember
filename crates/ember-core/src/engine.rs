@@ -329,6 +329,8 @@ fn body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: boo
             "temperature": s.temperature,
             "top_p": s.top_p,
             "max_tokens": s.max_tokens,
+            // Hosted OpenAI-style APIs accept at most 4 stop strings.
+            "stop": s.stop.iter().take(4).collect::<Vec<_>>(),
         });
     }
     json!({
@@ -342,6 +344,7 @@ fn body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: boo
         "repeat_penalty": s.repeat_penalty,
         "repetition_penalty": s.repeat_penalty,
         "max_tokens": s.max_tokens,
+        "stop": s.stop,
     })
 }
 
@@ -427,10 +430,22 @@ fn messages_body(
         "stream": stream,
         "output_config": { "effort": "low" },
     });
+    let stops: Vec<&String> = s.stop.iter().filter(|x| !x.trim().is_empty()).collect();
+    if !stops.is_empty() {
+        body["stop_sequences"] = json!(stops);
+    }
     if cfg.kind == EngineKind::Anthropic {
         body["fallbacks"] = json!("default");
     }
     body
+}
+
+/// A finished streamed reply.
+#[derive(Debug, Clone, Default)]
+pub struct Streamed {
+    pub text: String,
+    /// The model stopped because it hit the token limit; the reply can be continued.
+    pub truncated: bool,
 }
 
 /// Streams a reply, calling `on_token` with each new piece of text. Returns the full text.
@@ -439,9 +454,26 @@ pub async fn chat_stream<F, C>(
     cfg: &EngineConfig,
     msgs: &[ChatMessage],
     settings: &ModelSettings,
-    mut on_token: F,
+    on_token: F,
     cancel: C,
 ) -> Result<String>
+where
+    F: FnMut(&str),
+    C: Fn() -> bool,
+{
+    chat_stream_full(cfg, msgs, settings, on_token, cancel)
+        .await
+        .map(|s| s.text)
+}
+
+/// Like [`chat_stream`], and also says whether the reply was cut off by the token limit.
+pub async fn chat_stream_full<F, C>(
+    cfg: &EngineConfig,
+    msgs: &[ChatMessage],
+    settings: &ModelSettings,
+    mut on_token: F,
+    cancel: C,
+) -> Result<Streamed>
 where
     F: FnMut(&str),
     C: Fn() -> bool,
@@ -465,87 +497,231 @@ where
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(Error::Engine(format!(
-            "{} answered {status}: {}",
-            cfg.name,
-            text.trim()
+        return Err(Error::Engine(friendly_status(
+            cfg,
+            status.as_u16(),
+            text.trim(),
         )));
     }
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
-    let mut full = String::new();
-    let mut in_think = false;
+    // Bytes, not text: a multi-byte character (emoji) can be split across network chunks.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut st = StreamState::default();
+    let mut ended = false;
     while let Some(chunk) = stream.next().await {
         if cancel() {
             break;
         }
-        buf.push_str(&String::from_utf8_lossy(&chunk?));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim().to_string();
-            buf.drain(..=nl);
-            let Some(data) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim();
-            if data == "[DONE]" {
-                return Ok(clean_reply(&full));
+        buf.extend_from_slice(&chunk?);
+        while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=nl).collect();
+            if st.line(
+                cfg,
+                messages_api,
+                &String::from_utf8_lossy(&line),
+                &mut on_token,
+            )? {
+                ended = true;
+                break;
             }
-            let Ok(v) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            if messages_api {
-                match v.get("type").and_then(Value::as_str) {
-                    Some("message_stop") => return Ok(clean_reply(&full)),
-                    Some("error") => {
-                        let msg = v
-                            .pointer("/error/message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("unknown error");
-                        return Err(Error::Engine(format!("{}: {msg}", cfg.name)));
-                    }
-                    Some("message_delta")
-                        if v.pointer("/delta/stop_reason").and_then(Value::as_str)
-                            == Some("refusal") =>
-                    {
+        }
+        if ended {
+            break;
+        }
+    }
+    // A last line without a trailing newline.
+    if !ended && !buf.is_empty() && !cancel() {
+        st.line(
+            cfg,
+            messages_api,
+            &String::from_utf8_lossy(&buf),
+            &mut on_token,
+        )?;
+    }
+    Ok(Streamed {
+        text: clean_reply(&st.full),
+        truncated: st.truncated,
+    })
+}
+
+#[derive(Default)]
+struct StreamState {
+    full: String,
+    shown: usize,
+    truncated: bool,
+}
+
+impl StreamState {
+    /// Handles one SSE line. Returns true when the stream is finished.
+    fn line<F: FnMut(&str)>(
+        &mut self,
+        cfg: &EngineConfig,
+        messages_api: bool,
+        line: &str,
+        on_token: &mut F,
+    ) -> Result<bool> {
+        let line = line.trim();
+        let Some(data) = line.strip_prefix("data:") else {
+            return Ok(false);
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            return Ok(true);
+        }
+        let Ok(v) = serde_json::from_str::<Value>(data) else {
+            return Ok(false);
+        };
+        // An error sent in the middle of a stream (OpenAI-style or Messages API).
+        if let Some(e) = v.get("error") {
+            let msg = e
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| e.to_string());
+            return Err(Error::Engine(format!(
+                "{} stopped with an error: {msg}",
+                cfg.name
+            )));
+        }
+        if messages_api {
+            match v.get("type").and_then(Value::as_str) {
+                Some("message_stop") => return Ok(true),
+                Some("message_delta") => match v.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    Some("refusal") => {
                         return Err(Error::Engine(format!(
                             "{} declined to continue this conversation. Its usage rules are stricter than a local model's; try a local engine for this character.",
                             cfg.name
-                        )));
+                        )))
                     }
+                    Some("max_tokens") => self.truncated = true,
                     _ => {}
-                }
+                },
+                _ => {}
             }
-            let delta = if messages_api {
-                // Only visible text; thinking arrives as separate thinking deltas and is skipped.
-                if v.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
-                    v.pointer("/delta/text")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                } else {
-                    ""
-                }
-            } else {
-                v.pointer("/choices/0/delta/content")
+        } else if v
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            == Some("length")
+        {
+            self.truncated = true;
+        }
+        let delta = if messages_api {
+            // Only visible text; thinking arrives as separate thinking deltas and is skipped.
+            if v.pointer("/delta/type").and_then(Value::as_str) == Some("text_delta") {
+                v.pointer("/delta/text")
                     .and_then(Value::as_str)
                     .unwrap_or("")
-            };
-            if delta.is_empty() {
-                continue;
+            } else {
+                ""
             }
-            full.push_str(delta);
-            // Hide reasoning blocks from the live view.
-            if delta.contains("<think>") {
-                in_think = true;
+        } else {
+            v.pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        };
+        if delta.is_empty() {
+            return Ok(false);
+        }
+        self.full.push_str(delta);
+        // Show only text outside reasoning blocks, and hold back a possible partial tag.
+        let visible = visible_prefix(&self.full);
+        if visible.len() > self.shown {
+            on_token(&visible[self.shown..]);
+            self.shown = visible.len();
+        }
+        Ok(false)
+    }
+}
+
+/// The part of a streaming reply that is safe to show: reasoning removed, and any trailing
+/// text that could be the start of a `<think>`/`<thinking>` tag held back.
+fn visible_prefix(full: &str) -> String {
+    let mut out = String::new();
+    let mut rest = full;
+    loop {
+        let open = ["<think>", "<thinking>"]
+            .iter()
+            .filter_map(|t| rest.find(t).map(|i| (i, *t)))
+            .min_by_key(|(i, _)| *i);
+        match open {
+            Some((i, tag)) => {
+                out.push_str(&rest[..i]);
+                let close = if tag == "<think>" {
+                    "</think>"
+                } else {
+                    "</thinking>"
+                };
+                match rest[i..].find(close) {
+                    Some(j) => rest = &rest[i + j + close.len()..],
+                    None => return out,
+                }
             }
-            if !in_think {
-                on_token(delta);
-            }
-            if delta.contains("</think>") {
-                in_think = false;
+            None => {
+                // A reply that opens with reasoning but only shows the closing tag.
+                if let Some(j) = rest.find("</think>").or_else(|| rest.find("</thinking>")) {
+                    if out.is_empty() {
+                        let close_len = if rest[j..].starts_with("</think>") {
+                            8
+                        } else {
+                            11
+                        };
+                        rest = &rest[j + close_len..];
+                        out.clear();
+                        continue;
+                    }
+                }
+                // Hold back a trailing "<", "<th", ... that may become a tag.
+                let hold = rest
+                    .rfind('<')
+                    .filter(|k| "<thinking>".starts_with(&rest[*k..]) && rest.len() - k < 11);
+                out.push_str(&rest[..hold.unwrap_or(rest.len())]);
+                return out;
             }
         }
     }
-    Ok(clean_reply(&full))
+}
+
+/// Turns an HTTP error from an engine into something a person can act on.
+fn friendly_status(cfg: &EngineConfig, status: u16, body: &str) -> String {
+    let lower = body.to_lowercase();
+    if lower.contains("no model")
+        || lower.contains("model not found")
+        || lower.contains("not loaded")
+        || lower.contains("no models loaded")
+    {
+        return format!("{} has no model loaded. Load one in {} (or pick a model under Studio, Model), then try again.", cfg.name, cfg.name);
+    }
+    if status == 401 || status == 403 {
+        return format!(
+            "{} refused the API key ({status}). Check the key under Engines.",
+            cfg.name
+        );
+    }
+    if lower.contains("context") && (lower.contains("length") || lower.contains("exceed")) {
+        return format!("The conversation is longer than {}'s context window. Lower \"Context size\" under Studio, Model to match the model.", cfg.name);
+    }
+    let short: String = body.chars().take(300).collect();
+    format!("{} answered {status}: {short}", cfg.name)
+}
+
+/// Cuts a reply where the model starts writing the user's lines (for engines that ignore
+/// stop strings), and drops a leading "Name:" the model sometimes adds.
+pub fn trim_reply(text: &str, char_name: &str, stops: &[String]) -> String {
+    let mut out = text.to_string();
+    for s in stops {
+        let s = s.trim_start_matches('\n');
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(i) = out.find(&format!("\n{s}")) {
+            out.truncate(i);
+        }
+    }
+    let prefix = format!("{char_name}:");
+    if !char_name.is_empty() && out.trim_start().starts_with(&prefix) {
+        out = out.trim_start()[prefix.len()..].to_string();
+    }
+    out.trim().to_string()
 }
 
 /// One-shot completion for background jobs (suggestions, reflection).
@@ -570,10 +746,10 @@ pub async fn chat_once(
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(Error::Engine(format!(
-            "{} answered {status}: {}",
-            cfg.name,
-            text.trim()
+        return Err(Error::Engine(friendly_status(
+            cfg,
+            status.as_u16(),
+            text.trim(),
         )));
     }
     let v: Value = resp.json().await?;

@@ -46,6 +46,8 @@ pub struct Character {
     /// Extra instructions appended to the system prompt.
     pub custom_instructions: String,
     pub tags: Vec<String>,
+    /// Who made the card this character was imported from, kept for re-export.
+    pub creator: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -78,6 +80,7 @@ impl Default for Character {
             default_scenario: String::new(),
             custom_instructions: String::new(),
             tags: Vec::new(),
+            creator: String::new(),
             created_at: String::new(),
             updated_at: String::new(),
         }
@@ -357,6 +360,9 @@ pub struct ModelSettings {
     pub repeat_penalty: f32,
     pub max_tokens: u32,
     pub context_tokens: u32,
+    /// Stop strings for this request (e.g. "\nLeo:"), filled in per call; never stored.
+    #[serde(skip)]
+    pub stop: Vec<String>,
 }
 
 impl Default for ModelSettings {
@@ -370,6 +376,7 @@ impl Default for ModelSettings {
             repeat_penalty: 1.08,
             max_tokens: 400,
             context_tokens: 8192,
+            stop: Vec::new(),
         }
     }
 }

@@ -241,7 +241,7 @@ export interface AppSettings {
 
 export type StreamEvent =
   | { kind: "token"; text: string }
-  | { kind: "done"; message: Message }
+  | { kind: "done"; message: Message; truncated?: boolean }
   | { kind: "error"; message: string };
 
 export const MIN_AGE = 18;

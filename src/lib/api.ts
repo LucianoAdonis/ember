@@ -89,6 +89,8 @@ export const api = {
     call<Message>("send_message", { chatId, text, role, channel: channel(cb) }),
   regenerate: (messageId: string, cb: StreamCb) =>
     call<Message>("regenerate", { messageId, channel: channel(cb) }),
+  continueReply: (messageId: string, cb: StreamCb) =>
+    call<Message>("continue_reply", { messageId, channel: channel(cb) }),
   previewReply: (character: Character, history: Message[], cb: StreamCb) =>
     call<string>("preview_reply", { character, history, channel: channel(cb) }),
   stopGeneration: () => call<void>("stop_generation"),
