@@ -49,3 +49,8 @@ Data lives in the app data folder (`ember.db`), e.g. `~/Library/Application Supp
 ## License
 
 MIT
+
+## Updates and releases
+
+Installed copies update themselves from GitHub releases (Settings → Updates). See [docs/RELEASING.md](docs/RELEASING.md)
+for how a release is made.

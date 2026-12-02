@@ -277,3 +277,4 @@ button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-
   .chat-layout.side-open .side-panel { display: flex; position: absolute; right: 0; top: 0; bottom: 0; width: 280px; background: var(--panel); z-index: 7; box-shadow: -8px 0 24px rgba(0, 0, 0, 0.35); }
   .chat-layout { position: relative; }
 }
+.release-notes { white-space: pre-wrap; background: var(--panel-2); padding: 10px; border-radius: 8px; max-height: 200px; overflow: auto; }

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Area, Select, Slider, Text } from "../components/Fields";
 import { api, errorText } from "../lib/api";
+import Updates from "../components/Updates";
 import type { AppSettings, UserProfile, VaultStatus } from "../lib/types";
 
 export default function Settings({
@@ -99,6 +100,8 @@ export default function Settings({
       >
         Reset to Ember's defaults
       </button>
+
+      <Updates />
 
       <h3 className="section">Look</h3>
       <Select
