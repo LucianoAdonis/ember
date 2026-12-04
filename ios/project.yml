@@ -1,0 +1,65 @@
+# XcodeGen spec. Run `xcodegen` in this folder to create Cinder.xcodeproj.
+name: Cinder
+options:
+  bundleIdPrefix: com.neorgon
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+packages:
+  LlamaBinary:
+    path: LlamaBinary
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    # The working name lives here alone; the bundle id stays whatever the store name becomes.
+    APP_DISPLAY_NAME: Cinder
+    # The owner's Apple Developer team, shared with the other neorgon iOS apps.
+    # Not a secret: every signed build carries it.
+    DEVELOPMENT_TEAM: "HD6UHW644B"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  Cinder:
+    type: application
+    platform: iOS
+    sources:
+      - path: Cinder
+    dependencies:
+      - package: LlamaBinary
+        product: LlamaBinary
+    info:
+      path: Cinder/Info.plist
+      properties:
+        CFBundleDisplayName: $(APP_DISPLAY_NAME)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        # Lets you drop .gguf files into the app from Finder or the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    entitlements:
+      path: Cinder/Cinder.entitlements
+      properties:
+        # Raise the per-app memory limit on devices that support it. The real
+        # budget is read at runtime with os_proc_available_memory().
+        com.apple.developer.kernel.increased-memory-limit: true
+        com.apple.developer.kernel.extended-virtual-addressing: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.neorgon.cinder
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ENABLE_PREVIEWS: YES
+        GENERATE_INFOPLIST_FILE: NO

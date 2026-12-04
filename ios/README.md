@@ -1,0 +1,65 @@
+# Cinder (working name): local chat on iPhone and iPad
+
+Phase 1 proof from the iOS feasibility study: a SwiftUI app with llama.cpp linked in
+(Metal), which loads a GGUF file you copy onto the device, chats with it fully offline,
+and measures what matters for the later fit check: the app's real memory budget, the
+footprint while a model runs, and tokens per second.
+
+The app gets its own name and brand later. "Cinder" is a placeholder taken from Ember.
+
+## What is here
+
+| Path | What it does |
+| --- | --- |
+| `project.yml` | XcodeGen spec; generates `Cinder.xcodeproj` (not committed) |
+| `LlamaBinary/Package.swift` | Pulls the official llama.cpp xcframework (release b12973) as a Swift package |
+| `Cinder/Engine/LlamaEngine.swift` | Loads a model, formats chats with the model's template, streams replies, reuses the KV cache between turns, benchmarks |
+| `Cinder/Engine/DeviceMetrics.swift` | `os_proc_available_memory()`, physical footprint, Metal working set, thermal state |
+| `Cinder/Store/` | Model files on the device, chat state, measurements and the Markdown report |
+| `Cinder/Views/` | Chat, Models and Metrics tabs |
+
+The app requests `increased-memory-limit` and `extended-virtual-addressing`, the two
+entitlements that raise iOS's per-app memory cap on supported devices.
+
+## Build and run on your iPhone
+
+Needs a Mac with Xcode and XcodeGen (`brew install xcodegen`). The team id in
+`project.yml` is the same one the other neorgon iOS apps use.
+
+```sh
+cd ios
+make project          # generates Cinder.xcodeproj
+open Cinder.xcodeproj
+```
+
+Pick your iPhone as the run destination and press Run. The first build downloads the
+llama.cpp xcframework (about 75 MB). If Xcode complains about the memory entitlements,
+open Signing & Capabilities once so it registers them on the App ID. `make build`
+builds for the simulator and `make device` checks that the device build signs.
+
+The simulator works for the interface, but runs models on the CPU only, so its numbers
+mean nothing.
+
+## Getting a model onto the device
+
+- **From a Mac:** connect the iPhone, open it in Finder, go to Files, and drag a `.gguf`
+  onto Cinder. Pull to refresh in the Models tab.
+- **From the Files app:** Models tab, `+`, pick the file. It is copied into the app.
+
+Good first models (Q4_K_M from Hugging Face): Qwen3.5 2B (about 1.5 GB), Llama 3.2 3B
+(about 2 GB), Qwen3.5 4B (about 2.7 GB). On a 12 GB iPhone or a 16 GB iPad, try an 8B too.
+
+## What to measure
+
+For each model: load it, send a couple of messages, then run the benchmark in the
+Metrics tab. Try 4k and 8k context, and once with the quantized KV cache. Then use
+**Share report** in the Metrics tab and paste the Markdown back into the project.
+The numbers that answer the study's open question are the app budget at launch, the
+footprint after load, and whether bigger models load at all.
+
+## Known limits of the proof
+
+- Chat formatting uses llama.cpp's built-in template list, not full Jinja. Models with an
+  unknown template fall back to chatml and the app says so.
+- One chat, kept in memory only. No characters, vault, downloads or fit check yet; those
+  are phases 2 and 3.
