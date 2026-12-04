@@ -35,10 +35,10 @@ open Cinder.xcodeproj
 Pick your iPhone as the run destination and press Run. The first build downloads the
 llama.cpp xcframework (about 75 MB). If Xcode complains about the memory entitlements,
 open Signing & Capabilities once so it registers them on the App ID. `make build`
-builds for the simulator and `make device` checks that the device build signs.
+compiles without signing as a quick check, and `make device` checks that signing works.
 
-The simulator works for the interface, but runs models on the CPU only, so its numbers
-mean nothing.
+There is no simulator build: llama.cpp's release xcframework has no simulator slice,
+and the simulator would run models on the CPU, so its numbers would mean nothing.
 
 ## Getting a model onto the device
 

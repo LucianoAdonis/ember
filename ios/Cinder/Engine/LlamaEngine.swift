@@ -45,7 +45,7 @@ enum StopReason: String, Sendable, Codable {
     case cancelled = "stopped"
 }
 
-struct GenerationStats: Sendable, Codable {
+struct GenerationStats: Sendable, Codable, Equatable {
     var promptTokens: Int
     /// Prompt tokens actually evaluated; the rest were reused from the KV cache.
     var promptTokensEvaluated: Int
@@ -175,7 +175,7 @@ final class LlamaEngine: @unchecked Sendable {
         }
 
         var descBuffer = [CChar](repeating: 0, count: 256)
-        let descLength = llama_model_desc(model, &descBuffer, Int32(descBuffer.count))
+        let descLength = llama_model_desc(model, &descBuffer, descBuffer.count)
         let description = descLength > 0 ? String(cString: descBuffer) : "unknown"
 
         let template = llama_model_chat_template(model, nil).map { String(cString: $0) }
