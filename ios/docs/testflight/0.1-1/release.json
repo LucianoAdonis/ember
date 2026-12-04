@@ -1,0 +1,13 @@
+{
+  "projectRoot": "../../..",
+  "bundleId": "com.neorgon.cinder",
+  "listing": "build.json",
+  "teamId": "HD6UHW644B",
+  "deviceFamilies": [1, 2],
+  "extensionBundleIds": [],
+  "testFlightInternalTestingOnly": true,
+  "internalTesting": {
+    "groupId": "TO_FILL_AFTER_THE_GROUP",
+    "notes": "notes.txt"
+  }
+}
