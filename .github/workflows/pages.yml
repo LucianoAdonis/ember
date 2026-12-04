@@ -1,0 +1,40 @@
+name: pages
+# Publishes the landing page in site/ to GitHub Pages (planned at https://ember.neorgon.com/).
+# The site is static: HTML, CSS, one script and the screenshots in site/screenshots/. Download
+# buttons read the latest release from the GitHub API in the browser, so a new release needs
+# no change here. Nothing in this workflow builds or touches the app.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: true
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      # actions/checkout can't read SHA-256 repositories, so fetch with plain git (as in ci.yml).
+      - name: Checkout
+        shell: bash
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 -q origin "${{ github.sha }}"
+          git checkout -q --detach FETCH_HEAD
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v5
