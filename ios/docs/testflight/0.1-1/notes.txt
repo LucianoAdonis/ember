@@ -1,0 +1,1 @@
+Phase 1 proof. Copy a GGUF model onto the iPhone (Finder > your iPhone > Files > Cinder, or the + in Models), load it, chat, then run the benchmark in Metrics and share the report. Try 4k and 8k context and the q8_0 KV cache.
