@@ -63,3 +63,28 @@ footprint after load, and whether bigger models load at all.
   unknown template fall back to chatml and the app says so.
 - One chat, kept in memory only. No characters, vault, downloads or fit check yet; those
   are phases 2 and 3.
+
+## TestFlight
+
+Releases follow Pittari's flow (energon-a-secas/qrpass-ios, `docs/RELEASE.md`): the
+neorgon workspace's release toolkit (`$NEORGON/tooling/ios-release`, default
+`~/Dev/Projects/neorgon`) with yomu-ios's App Store Connect key, read in place.
+
+| What | Value |
+|---|---|
+| App ID | `com.neorgon.cinder` (`HDX9BMKSB9`), with Increased Memory Limit and Extended Virtual Addressing ticked on developer.apple.com (the API refuses both) |
+| App Store Connect app | `6842920292`, "Cinder: Private AI Chat", SKU `cinder-ios`, English (U.S.) |
+| TestFlight | internal group "Cinder Test" (`1194ae0a-1114-4389-b319-b83e35f49029`), automatic distribution, the account holder as tester |
+
+```sh
+make ids                    # the App ID, its capabilities and the app record
+make archive BUILD=n        # unsigned Release archive, verify-archive.py, ad hoc entitlements, check-release.sh
+make upload BUILD=n         # signed with App Store profiles and uploaded, internal testing only
+make beta-status BUILD=n    # Apple's processing
+make beta BUILD=n APPLY=1   # What to Test from notes.txt, and the build in "Cinder Test"
+```
+
+Each build has a package in `docs/testflight/<version>-<build>/`; start a new one from a
+copy of the last with `build` raised. Build 1 (0.1) went up on 2026-12-04: both memory
+entitlements survived App Store signing, and Apple marked it VALID and in beta testing
+the same morning.
