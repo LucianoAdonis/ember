@@ -84,6 +84,32 @@ make beta-status BUILD=n    # Apple's processing
 make beta BUILD=n APPLY=1   # What to Test from notes.txt, and the build in "Cinder Test"
 ```
 
+### CI and TestFlight from GitHub
+
+`.github/workflows/ios.yml` compiles the app unsigned on every pull request and push
+to `main` that touches `ios/`, on GitHub's macOS runner (Xcode 26.6, the newest it
+has; free for this public repo). It also uploads to TestFlight without the Mac:
+
+- **Actions > iOS > Run workflow**, with a build number. Untick *upload* for a
+  rehearsal: the App Store–signed `.ipa` is kept as an artifact for 14 days.
+- Or push a tag `ios-v<version>-b<build>`, for example `ios-v0.1-b2`. The version
+  must match `MARKETING_VERSION` in `project.yml`.
+
+Either way it does what `make archive` and `make upload` do: an unsigned Release
+archive, signed ad hoc with the entitlements, then cloud-managed App Store signing
+with an App Store Connect API key, `check-release.sh` on the signed app, and the
+upload (internal testing only). Repository secrets, the same names as Pittari's:
+
+| Secret | Value |
+|---|---|
+| `ASC_PRIVATE_KEY` | contents of the `AuthKey_<id>.p8` file |
+| `ASC_KEY_ID` | its key id |
+| `ASC_ISSUER_ID` | the team's issuer id (App Store Connect > Users and Access > Integrations) |
+
+The key must be Admin, or App Manager with access to cloud-managed distribution
+certificates; yomu-ios's key, which the Mac flow uses, is one. Build numbers are
+shared with uploads from the Mac, so always pick one above the last.
+
 Each build has a package in `docs/testflight/<version>-<build>/`; start a new one from a
 copy of the last with `build` raised. Build 1 (0.1) went up on 2026-12-04: both memory
 entitlements survived App Store signing, and Apple marked it VALID and in beta testing
