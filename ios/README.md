@@ -57,12 +57,33 @@ Metrics tab. Try 4k and 8k context, and once with the quantized KV cache. Then u
 The numbers that answer the study's open question are the app budget at launch, the
 footprint after load, and whether bigger models load at all.
 
+## Get Models (Phase 2)
+
+The Get Models tab adds what the study's Phase 2 asks for:
+
+- **Picked for Cinder:** a short list of mainstream instruct models
+  (`Cinder/Resources/catalog.json`), refreshed at launch from this repo's `main` on
+  GitHub. Each file's size and SHA-256 come from Hugging Face; a `sha256` in the JSON
+  pins a file.
+- **Any model:** Hugging Face search for GGUF repos, behind a one-time 18+ confirmation.
+  Split files and multimodal projectors are left out.
+- **Fit check:** before downloading, Cinder reads the file's GGUF header with range
+  requests (a few MB, never the weights) and works out weights + KV cache + compute
+  buffers against the budget iOS gives the app on this device, for each context size.
+  Rows show a rough verdict from the file size; the file's page shows the exact one.
+  Models already on the device get the same check from their own header.
+  The overhead numbers are estimates until Phase 1's reports calibrate them.
+- **Downloads:** a background URLSession straight from Hugging Face; they keep going
+  with the app closed, pause and resume, check free space first, and are verified
+  against the SHA-256 before they appear in Models.
+- **Offline mode:** blocks every request; the app talks only to huggingface.co and to
+  GitHub for the catalog.
+
 ## Known limits of the proof
 
 - Chat formatting uses llama.cpp's built-in template list, not full Jinja. Models with an
   unknown template fall back to chatml and the app says so.
-- One chat, kept in memory only. No characters, vault, downloads or fit check yet; those
-  are phases 2 and 3.
+- One chat, kept in memory only. No characters or vault yet; those are Phase 3.
 
 ## TestFlight
 

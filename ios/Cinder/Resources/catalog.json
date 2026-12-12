@@ -1,0 +1,87 @@
+{
+  "version": 1,
+  "note": "Cinder's curated models: mainstream instruct models only. The app resolves each file's size and SHA-256 from Hugging Face at runtime; pin sha256 here to freeze a file.",
+  "models": [
+    {
+      "id": "llama-3.2-1b",
+      "name": "Llama 3.2 1B Instruct",
+      "maker": "Meta",
+      "repo": "bartowski/Llama-3.2-1B-Instruct-GGUF",
+      "file": "Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+      "license": "Llama 3.2 Community License",
+      "summary": "Tiny and fast. Good for quick answers on any iPhone."
+    },
+    {
+      "id": "qwen3-1.7b",
+      "name": "Qwen3 1.7B",
+      "maker": "Alibaba Qwen",
+      "repo": "bartowski/Qwen_Qwen3-1.7B-GGUF",
+      "file": "Qwen_Qwen3-1.7B-Q4_K_M.gguf",
+      "license": "Apache 2.0",
+      "summary": "Small model with a thinking mode. Runs comfortably on 6 GB phones."
+    },
+    {
+      "id": "llama-3.2-3b",
+      "name": "Llama 3.2 3B Instruct",
+      "maker": "Meta",
+      "repo": "bartowski/Llama-3.2-3B-Instruct-GGUF",
+      "file": "Llama-3.2-3B-Instruct-Q4_K_M.gguf",
+      "license": "Llama 3.2 Community License",
+      "summary": "A well-rounded everyday chat model."
+    },
+    {
+      "id": "phi-4-mini",
+      "name": "Phi-4 mini Instruct",
+      "maker": "Microsoft",
+      "repo": "bartowski/microsoft_Phi-4-mini-instruct-GGUF",
+      "file": "microsoft_Phi-4-mini-instruct-Q4_K_M.gguf",
+      "license": "MIT",
+      "summary": "Strong at reasoning and maths for its size."
+    },
+    {
+      "id": "gemma-3-4b",
+      "name": "Gemma 3 4B Instruct",
+      "maker": "Google",
+      "repo": "bartowski/google_gemma-3-4b-it-GGUF",
+      "file": "google_gemma-3-4b-it-Q4_K_M.gguf",
+      "license": "Gemma Terms of Use",
+      "summary": "Fluent writer with many languages."
+    },
+    {
+      "id": "qwen3-4b",
+      "name": "Qwen3 4B",
+      "maker": "Alibaba Qwen",
+      "repo": "bartowski/Qwen_Qwen3-4B-GGUF",
+      "file": "Qwen_Qwen3-4B-Q4_K_M.gguf",
+      "license": "Apache 2.0",
+      "summary": "The best all-rounder that fits most recent iPhones."
+    },
+    {
+      "id": "mistral-7b",
+      "name": "Mistral 7B Instruct v0.3",
+      "maker": "Mistral AI",
+      "repo": "bartowski/Mistral-7B-Instruct-v0.3-GGUF",
+      "file": "Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+      "license": "Apache 2.0",
+      "summary": "Classic 7B. Needs an iPhone or iPad with 8 GB or more."
+    },
+    {
+      "id": "llama-3.1-8b",
+      "name": "Llama 3.1 8B Instruct",
+      "maker": "Meta",
+      "repo": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+      "file": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+      "license": "Llama 3.1 Community License",
+      "summary": "Larger and smarter. For 12 GB iPhones and 16 GB iPads."
+    },
+    {
+      "id": "qwen3-8b",
+      "name": "Qwen3 8B",
+      "maker": "Alibaba Qwen",
+      "repo": "bartowski/Qwen_Qwen3-8B-GGUF",
+      "file": "Qwen_Qwen3-8B-Q4_K_M.gguf",
+      "license": "Apache 2.0",
+      "summary": "Big model with a thinking mode. For 12 GB iPhones and 16 GB iPads."
+    }
+  ]
+}
