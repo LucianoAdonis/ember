@@ -59,9 +59,19 @@ jobs:
         run: |
           brew install xcodegen
           xcodebuild -version
+      - name: Generate the project and resolve llama.cpp
+        working-directory: ios
+        timeout-minutes: 10
+        run: |
+          make project
+          xcodebuild -project Cinder.xcodeproj -scheme Cinder -derivedDataPath build -resolvePackageDependencies
       - name: Compile for devices, unsigned
         working-directory: ios
-        run: make build
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          xcodebuild -project Cinder.xcodeproj -scheme Cinder -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build | { grep -E "error:|warning:|\*\* BUILD|Compiling|Ld " || true; }
 
   testflight:
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
