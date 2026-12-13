@@ -39,6 +39,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # SwiftPM's download of the xcframework hangs on these runners: ios/scripts/fetch-llama.sh.
+  LLAMA_XCFRAMEWORK_LOCAL: "1"
   # GitHub's newest hosted Xcode. App Store uploads need the iOS 26 SDK or later.
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 
@@ -59,24 +61,14 @@ jobs:
         run: |
           brew install xcodegen
           xcodebuild -version
-      - name: Fetch llama.cpp with SwiftPM
-        working-directory: ios/LlamaBinary
-        timeout-minutes: 5
-        run: |
-          time curl -sSfL -o /tmp/llama.zip "$(sed -n -E 's/.*url: "(.*)".*/\1/p' Package.swift)"
-          ls -l /tmp/llama.zip
-          time swift package resolve -v
-      - name: Generate the project and resolve llama.cpp
-        working-directory: ios
-        timeout-minutes: 5
-        run: |
-          make project
-          xcodebuild -project Cinder.xcodeproj -scheme Cinder -derivedDataPath build -resolvePackageDependencies -verbose
+      - name: llama.cpp
+        run: ios/scripts/fetch-llama.sh
       - name: Compile for devices, unsigned
         working-directory: ios
         timeout-minutes: 30
         run: |
           set -o pipefail
+          make project
           xcodebuild -project Cinder.xcodeproj -scheme Cinder -destination 'generic/platform=iOS' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO build | { grep -E "error:|warning:|\*\* BUILD|Compiling|Ld " || true; }
 
@@ -115,6 +107,8 @@ jobs:
         run: |
           brew install xcodegen
           xcodebuild -version
+      - name: llama.cpp
+        run: ios/scripts/fetch-llama.sh
       - name: App Store Connect key
         env:
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
