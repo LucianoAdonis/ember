@@ -1,0 +1,185 @@
+name: iOS
+# Cinder, the iPhone and iPad app in ios/ (ios/README.md, CI and TestFlight).
+#
+# - Every pull request and push to main that touches ios/ compiles the app for
+#   devices without signing, on GitHub's macOS runner (free for public repos).
+# - Run it by hand (Actions > iOS > Run workflow) with a build number, or push a
+#   tag like ios-v0.1-b2, to make a Release archive, sign it for the App Store
+#   with cloud-managed signing and upload it to TestFlight. "upload: false" is a
+#   rehearsal: the signed .ipa is kept as an artifact for 14 days and nothing
+#   goes to Apple.
+#
+# Signing needs three repository secrets, the same ones Pittari's release uses:
+# ASC_PRIVATE_KEY (the .p8's contents), ASC_KEY_ID and ASC_ISSUER_ID. The key
+# must be an Admin (or App Manager with access to cloud-managed distribution
+# certificates) key of team HD6UHW644B. Nothing else is needed: no .p12, no
+# provisioning profiles; Xcode fetches both with the key.
+on:
+  pull_request:
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+  push:
+    branches: [main]
+    paths: ["ios/**", ".github/workflows/ios.yml"]
+    tags: ["ios-v*"]
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Build number (CFBundleVersion); must be higher than every upload so far
+        required: true
+      upload:
+        description: Upload to TestFlight (false keeps the signed .ipa as an artifact only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # SwiftPM's download of the xcframework hangs on these runners: ios/scripts/fetch-llama.sh.
+  LLAMA_XCFRAMEWORK_LOCAL: "1"
+  # GitHub's newest hosted Xcode. App Store uploads need the iOS 26 SDK or later.
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      # actions/checkout can't read SHA-256 repositories, so fetch with plain git.
+      - name: Checkout
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 -q origin "${{ github.sha }}"
+          git checkout -q --detach FETCH_HEAD
+      - name: Tools
+        run: |
+          brew install xcodegen
+          xcodebuild -version
+      - name: llama.cpp
+        run: ios/scripts/fetch-llama.sh
+      - name: Compile for devices, unsigned
+        working-directory: ios
+        timeout-minutes: 30
+        run: |
+          set -o pipefail
+          make project
+          xcodebuild -project Cinder.xcodeproj -scheme Cinder -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build | { grep -E "error:|warning:|\*\* BUILD|Compiling|Ld " || true; }
+
+  testflight:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: testflight
+    steps:
+      - name: Checkout
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 -q origin "${{ github.sha }}"
+          git checkout -q --detach FETCH_HEAD
+      - name: Version and build
+        id: v
+        env:
+          INPUT_BUILD: ${{ inputs.build }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n -E 's/^ *MARKETING_VERSION: "(.*)"/\1/p' ios/project.yml)
+          if [ "$REF_TYPE" = tag ]; then
+            # ios-v0.1-b2: the version must match project.yml, the build comes from the tag.
+            [[ "$REF_NAME" =~ ^ios-v([0-9.]+)-b([1-9][0-9]*)$ ]] || { echo "::error::Tag must look like ios-v$version-b<build>"; exit 1; }
+            [ "${BASH_REMATCH[1]}" = "$version" ] || { echo "::error::Tag version ${BASH_REMATCH[1]} is not project.yml's $version"; exit 1; }
+            build=${BASH_REMATCH[2]}; upload=true
+          else
+            build=$INPUT_BUILD; upload=${{ inputs.upload }}
+          fi
+          [[ "$build" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Build must be a positive integer"; exit 1; }
+          echo "Cinder $version ($build), upload=$upload"
+          { echo "version=$version"; echo "build=$build"; echo "upload=$upload"; } >> "$GITHUB_OUTPUT"
+      - name: Tools
+        run: |
+          brew install xcodegen
+          xcodebuild -version
+      - name: llama.cpp
+        run: ios/scripts/fetch-llama.sh
+      - name: App Store Connect key
+        env:
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          [ -n "$ASC_PRIVATE_KEY" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] || {
+            echo "::error::Missing ASC_PRIVATE_KEY, ASC_KEY_ID or ASC_ISSUER_ID (ios/README.md, CI and TestFlight)"; exit 1; }
+          umask 077
+          printf '%s\n' "$ASC_PRIVATE_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+      - name: Archive, unsigned, then ad hoc with the entitlements
+        working-directory: ios
+        env:
+          BUILD: ${{ steps.v.outputs.build }}
+        run: |
+          make project
+          xcodebuild -project Cinder.xcodeproj -scheme Cinder -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/ci/Cinder.xcarchive \
+            -derivedDataPath build/ci/DerivedData CODE_SIGNING_ALLOWED=NO \
+            CURRENT_PROJECT_VERSION="$BUILD" archive -quiet
+          app=build/ci/Cinder.xcarchive/Products/Applications/Cinder.app
+          [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")" = com.neorgon.cinder ]
+          [ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$app/Info.plist")" = "$BUILD" ]
+          # An unsigned archive carries no entitlements and the export would sign
+          # without them (the same step as make archive): frameworks first, then the app.
+          find "$app/Frameworks" -maxdepth 1 \( -name '*.framework' -o -name '*.dylib' \) -exec codesign --force -s - {} \; 2>/dev/null || true
+          codesign --force -s - --entitlements Cinder/Cinder.entitlements "$app"
+          scripts/check-release.sh "$app"
+      - name: Sign for the App Store
+        working-directory: ios
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          options() { # $1: export or upload
+            /usr/libexec/PlistBuddy -c "Add :method string app-store-connect" \
+              -c "Add :destination string $1" -c "Add :signingStyle string automatic" \
+              -c "Add :teamID string HD6UHW644B" -c "Add :manageAppVersionAndBuildNumber bool false" \
+              -c "Add :uploadSymbols bool true" -c "Add :testFlightInternalTestingOnly bool true" \
+              "build/ci/$1.plist" >/dev/null
+          }
+          options export; options upload
+          xcodebuild -exportArchive -archivePath build/ci/Cinder.xcarchive \
+            -exportOptionsPlist build/ci/export.plist -exportPath build/ci/export \
+            -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          rm -rf build/ci/verified && mkdir -p build/ci/verified
+          ditto -x -k build/ci/export/Cinder.ipa build/ci/verified
+          codesign --verify --deep --strict build/ci/verified/Payload/Cinder.app
+          scripts/check-release.sh build/ci/verified/Payload/Cinder.app
+      - name: Upload to TestFlight
+        if: steps.v.outputs.upload == 'true'
+        working-directory: ios
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcodebuild -exportArchive -archivePath build/ci/Cinder.xcarchive \
+            -exportOptionsPlist build/ci/upload.plist -exportPath build/ci/upload \
+            -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+          echo "Uploaded Cinder ${{ steps.v.outputs.version }} (${{ steps.v.outputs.build }}). Apple processes it in a few minutes; it then reaches the internal group by itself."
+      - name: Remove the key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/AuthKey.p8"
+      - name: Keep the signed app
+        uses: actions/upload-artifact@v4
+        with:
+          name: cinder-${{ steps.v.outputs.version }}-${{ steps.v.outputs.build }}
+          path: |
+            ios/build/ci/export/Cinder.ipa
+            ios/build/ci/Cinder.xcarchive/dSYMs
+          if-no-files-found: error
+          retention-days: 14

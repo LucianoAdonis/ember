@@ -65,12 +65,23 @@ struct ModelsView: View {
 private struct ModelRow: View {
     @Environment(ChatSession.self) private var session
     let model: ModelFile
+    @State private var info: GGUFInfo?
+
+    private var fit: FitCheck {
+        FitCheck.check(fileBytes: model.bytes, info: info, device: session.device,
+                       context: Int(session.loadOptions.contextLength), quantizedKV: session.loadOptions.quantizedKV)
+    }
 
     var body: some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(model.name).font(.body).lineLimit(2)
-                Text(model.bytes.byteString).font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text(model.bytes.byteString)
+                    if let max = fit.maxContext { Text("· up to \(max / 1024)k context") }
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                FitBadge(fit: fit)
             }
             Spacer()
             if session.loadingModel == model {
@@ -83,6 +94,10 @@ private struct ModelRow: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(session.loadingModel != nil)
             }
+        }
+        .task(id: model.url) {
+            let url = model.url
+            info = await Task.detached(priority: .utility) { try? GGUFParser.parse(fileAt: url) }.value
         }
     }
 }
