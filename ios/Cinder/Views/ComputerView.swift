@@ -20,6 +20,7 @@ struct ComputerView: View {
             if let model = session.remote?.model {
                 Section("In use") {
                     LabeledContent(model.name, value: model.host)
+                    LabeledContent("API key", value: model.key == nil ? "None" : "Sent with each message")
                     Button("Stop using") { Task { await session.disconnectComputer() } }
                 }
             }

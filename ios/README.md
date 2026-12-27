@@ -97,9 +97,11 @@ share. Off until you turn it on. The code is in `Cinder/Remote/`.
   and port it was used at, and is never sent to another. Changing the address clears it,
   edits included, and the screen says so; a key typed into an empty field stays until its
   first use. Pasting a new key over a used one counts as an edit: change the address first.
-- Emptying the field removes the saved key at once, with no undo, and a model in use at
-  that address stops sending it. Editing it changes nothing for that model until Connect.
-- One key is kept. Connecting elsewhere with a key replaces it; without one, it stays.
+- Emptying the field of a key used at that address removes the saved one at once, with no
+  undo, and a model in use there stops sending it. Editing it changes nothing for that model until Connect.
+- One key is kept. Connecting elsewhere with a key replaces it; without one, it stays,
+  also for a model in use. A key counts as accepted once the server lists its models,
+  which some servers do for anyone, so a wrong key may only show when you chat.
 - **That tie is not proof of identity.** Cinder can't tell which machine answers at an
   address. If another computer gets the same IP or `.local` name, on this network or a
   different one, it receives the chat and the key. Closing that gap needs encryption
@@ -133,7 +135,8 @@ on a Mac or Linux, with a scripted transport in place of the network and stubs f
 llama.cpp and the device numbers (`Tests/Stubs`): no server, no sockets. `Package.swift`
 is only for this. `scripts/check-protections.py` removes the main protections one at a
 time in a temporary copy and expects the tests to fail each time (a few minutes; words
-after it pick some, so it can run in parts). CI doesn't run either yet.
+after it pick some, so it can run in parts; on a Mac it skips the one check of
+`HTTPTransport`'s stand-in). CI doesn't run either yet.
 
 Not verified yet, because it needs a build for iOS and a real device:
 

@@ -98,6 +98,16 @@ final class StreamLifetimeTests: XCTestCase {
     }
     #endif
 
+    /// What the real transport sets up. That URLSession honours it is for a device to show.
+    func testTheRealTransportRefusesRedirectsAndSkipsProxies() {
+        let config = HTTPTransport.configuration()
+        XCTAssertEqual(config.connectionProxyDictionary?.isEmpty, true)
+        XCTAssertNil(config.urlCache?.cachedResponse(for: URLRequest(url: URL(string: "http://192.168.1.20")!)))
+        let session = HTTPTransport.session(config)
+        defer { session.invalidateAndCancel() }
+        XCTAssertTrue(session.delegate is NoRedirects)
+    }
+
     /// The same through the chat: Stop in the same breath as Send, before the request starts.
     @MainActor
     func testStopRightAfterSendNeverUsesAClosedSession() async throws {

@@ -28,7 +28,7 @@ PROTECTIONS = [
      'takeChat(as: .computer(model.baseURL, model: ""))',
      "testNoRouteSendsAChatToAnotherModel"),
     ("chat rule: models on the device take part", SESSION,
-     "            takeChat(as: owner)\n", "",
+     "            takeChat(as: .device(model.url, same ? file : .unknown))\n", "",
      "testNoRouteSendsAChatToAnotherModel"),
     ("crash: cancelling doesn't close the session", TRANSPORT,
      """        defer { close() }
@@ -56,13 +56,14 @@ PROTECTIONS = [
      "        stoppedByPerson = false\n", "",
      "testAnOldStopDoesNotCountForTheNextReply"),
     ("cleared key stays away", CONNECTION,
-     "if newValue.isEmpty, let url,", "if false, let url,",
+     "if keys.load()?.belongs(to: url) == true { keys.save(nil) }", "",
      "testAClearedKeyStaysAway"),
     ("used key cleared with its address", KEY,
      "if let origin, origin != url.map(RemoteAddress.origin) {", "if false {",
      "testUsedKeyIsClearedWhenTheAddressChanges"),
     ("chat rule: a replaced file is another model", SESSION,
-     "FileIdentity(of: model.url))", 'FileIdentity(of: URL(fileURLWithPath: "/")))',
+     "takeChat(as: .device(model.url, same ? file : .unknown))",
+     'takeChat(as: .device(model.url, FileIdentity(of: URL(fileURLWithPath: "/"))))',
      "testAReplacedFileDoesNotGetTheOldFilesChat"),
     ("crash: the real transport uses StreamLifetime", HTTP,
      """        try await StreamLifetime.run {
@@ -82,7 +83,7 @@ PROTECTIONS = [
 """,
      "testTheRealTransportNeverOpensOnAClosedSession"),
     ("cleared key leaves the model in use", CONNECTION,
-     "if newValue.isEmpty, let url { onKeyChanged(url, nil) }", "",
+     "                onKeyChanged(url, nil)\n", "",
      "testClearingTheKeyReachesTheModelInUse"),
     ("key of another address leaves the active one alone", SESSION,
      "guard let remote, RemoteAddress.origin(of: remote.model.baseURL) == origin else", "guard let remote else",
@@ -90,8 +91,20 @@ PROTECTIONS = [
     ("late success of an old attempt", CONNECTION,
      "guard id == attempts else { return } // edited", "if false { return } // edited",
      "testASuccessThatArrivesAfterAnEditIsIgnored"),
+    ("chat rule: a file replaced during the load is another model", SESSION,
+     "same ? file : .unknown", "file",
+     "testAFileReplacedDuringTheLoadDoesNotGetTheChat"),
+    ("an unused key takes nothing with it", CONNECTION,
+     "if newValue.isEmpty, let url, origin == RemoteAddress.origin(of: url) {", "if newValue.isEmpty, let url {",
+     "testEmptyingAnUnusedKeyLeavesTheSavedOneAlone"),
+    ("connecting asks for the block count at once", CONNECTION,
+     "listModels(url, used, transport, blocks)", "listModels(url, used, transport, AppSettings.computerBlocks)",
+     "testAnOfflineBlinkRightAfterConnectSendsNothing"),
+    ("redirects: the real session has the delegate that refuses them", HTTP,
+     "delegate: NoRedirects()", "delegate: nil",
+     "testTheRealTransportRefusesRedirectsAndSkipsProxies"),
     ("another address's key survives a connect without one", CONNECTION,
-     "if used != nil || keys.load()?.belongs(to: url) == true { keys.save(used) }", "keys.save(used)",
+     "                if let used {\n                    keys.save(used)", "                keys.save(used)\n                if let used {",
      "testConnectingWithoutAKeyKeepsAnotherAddressesKey"),
     ("refused connect doesn't tie the key", CONNECTION,
      "if let block = AppSettings.computerBlock {", "if let block = AppSettings.computerBlock, false {",
@@ -129,6 +142,23 @@ PROTECTIONS = [
 ]
 
 
+# Tests that only Linux builds, over the stand-in for `URLSession.bytes(for:)`.
+LINUX_ONLY = {"testTheRealTransportNeverOpensOnAClosedSession"}
+
+
+def descendants(pid):
+    """swift runs the tests in a process group of their own, so they are found by parent."""
+    table = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+    children = {}
+    for line in table.splitlines():
+        child, parent = map(int, line.split())
+        children.setdefault(parent, []).append(child)
+    found = [pid]
+    for parent in found:
+        found += children.get(parent, [])
+    return found[1:]
+
+
 def main():
     words = [w.lower() for w in sys.argv[1:]]
     chosen = [p for p in PROTECTIONS if not words or any(w in p[0].lower() for w in words)]
@@ -145,11 +175,15 @@ def main():
 
         def failing_tests():
             run = subprocess.Popen(["swift", "test", "--scratch-path", build], cwd=copy, text=True,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             try:
                 output, _ = run.communicate(timeout=LIMIT)
             except subprocess.TimeoutExpired:
-                os.killpg(run.pid, signal.SIGKILL)  # only this run and the tests it started
+                for pid in [run.pid, *descendants(run.pid)]:  # only this run and what it started
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 run.communicate()
                 return 1, {f"nothing ended in {LIMIT} s"}
             if "Test Suite" not in output:
@@ -164,6 +198,9 @@ def main():
         if code:
             sys.exit(f"The tests must pass before anything is removed: {sorted(failed)}")
         for name, file, protection, without, test in chosen:
+            if test in LINUX_ONLY and sys.platform != "linux":
+                print(f"skipped  {name}  (only Linux builds its test)", flush=True)
+                continue
             path = copy / file
             original = path.read_text()
             if original.count(protection) != 1:

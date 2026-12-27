@@ -37,13 +37,13 @@ struct HTTPTransport: RemoteTransport {
         }
     }
 
-    private static func configuration() -> URLSessionConfiguration {
+    static func configuration() -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         return config
     }
 
-    private static func session(_ config: URLSessionConfiguration) -> URLSession {
+    static func session(_ config: URLSessionConfiguration) -> URLSession {
         URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }
 }

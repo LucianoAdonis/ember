@@ -38,6 +38,7 @@ final class LocalScript: @unchecked Sendable {
     private var _stops = 0, _benchmarks = 0
     private var _loads: [String] = []
     private var _answer = "local", _fallback = false
+    private var _onLoad: (() -> Void)?
     private var _sent: [[ChatTurn]] = []
     private var held: [() -> Void] = []
 
@@ -52,6 +53,8 @@ final class LocalScript: @unchecked Sendable {
     var usesFallbackTemplate: Bool { get { lock.withLock { _fallback } } set { lock.withLock { _fallback = newValue } } }
     /// The path of every file that loaded.
     var loads: [String] { lock.withLock { _loads } }
+    /// Runs just before a file is opened.
+    var onLoad: (() -> Void)? { get { lock.withLock { _onLoad } } set { lock.withLock { _onLoad = newValue } } }
     var benchmarks: Int { lock.withLock { _benchmarks } }
     var stops: Int { lock.withLock { _stops } }
     /// The turns of every request to a model on the device.
@@ -60,7 +63,7 @@ final class LocalScript: @unchecked Sendable {
     func reset() {
         lock.withLock {
             (_failsToLoad, _finishes, _holdsStop, _stops, _sent, held) = (false, false, false, 0, [], [])
-            (_loads, _benchmarks, _answer, _fallback) = ([], 0, "local", false)
+            (_loads, _benchmarks, _answer, _fallback, _onLoad) = ([], 0, "local", false, nil)
         }
     }
     func loaded(_ path: String) { lock.withLock { _loads.append(path) } }
@@ -99,6 +102,7 @@ final class LlamaEngine: @unchecked Sendable {
 
     static func load(path: String, options: LoadOptions) throws -> LlamaEngine {
         if LocalScript.shared.failsToLoad { throw LoadFailed() }
+        LocalScript.shared.onLoad?()
         LocalScript.shared.loaded(path)
         return LlamaEngine(options: options)
     }

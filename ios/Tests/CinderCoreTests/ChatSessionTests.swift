@@ -217,6 +217,16 @@ final class ChatSessionTests: XCTestCase {
         XCTAssertEqual(one.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer new")
     }
 
+    func testAClearedKeyReachesAPendingSwitchAtAnotherPath() async throws {
+        let session = try await busyWithALocalReply()
+        let use = try await waiting { await session.use(self.model(key: "old")) }
+        let path = try RemoteAddress.baseURL(from: "http://192.168.1.20:1234/api/v1", server: .lmStudio)
+        session.keyChanged(to: nil, at: path)
+        await release(use)
+        XCTAssertNotNil(session.remote)
+        XCTAssertNil(session.remote?.model.key)
+    }
+
     func testAKeyOfAnotherAddressDoesNotTouchASwitch() async throws {
         let session = try await busyWithALocalReply()
         let other = try RemoteAddress.baseURL(from: "192.168.1.21", server: .lmStudio)
@@ -383,14 +393,41 @@ final class ChatSessionTests: XCTestCase {
         }
     }
 
+    /// The new file arrives after the load has begun, or while it waits for a reply to end.
+    func testAFileReplacedDuringTheLoadDoesNotGetTheChat() async throws {
+        LocalScript.shared.finishes = true
+        let mine = try TemporaryModel()
+        defer { mine.remove() }
+        let session = ChatSession(transport: TransportQueue())
+        await session.load(mine.file)
+        session.send("private")
+        try await eventually { !session.isGenerating }
+        LocalScript.shared.onLoad = { try! mine.replace() }
+        await session.load(mine.file)
+        XCTAssertEqual(texts(session), [])
+        LocalScript.shared.onLoad = nil
+
+        LocalScript.shared.finishes = false
+        LocalScript.shared.holdsStop = true
+        session.send("private")
+        try await eventually { session.messages.last?.text == "local" }
+        let load = try await waiting { await session.load(mine.file) }
+        try mine.replace()
+        await release(load)
+        XCTAssertEqual(texts(session), [])
+    }
+
     func testAFileThatCannotBeReadIsNeverTheSame() throws {
         XCTAssertNotEqual(FileIdentity(of: local.url), FileIdentity(of: local.url))
         let mine = try TemporaryModel()
         defer { mine.remove() }
         XCTAssertEqual(FileIdentity(of: mine.file.url), FileIdentity(of: mine.file.url))
-        let before = FileIdentity(of: mine.file.url)
-        try mine.replace()
-        XCTAssertNotEqual(FileIdentity(of: mine.file.url), before)
+        // Each of number, size and date is enough by itself.
+        for change in [{ try mine.replace(sameDate: true) }, mine.grow, mine.touch] {
+            let before = FileIdentity(of: mine.file.url)
+            try change()
+            XCTAssertNotEqual(FileIdentity(of: mine.file.url), before)
+        }
     }
 
     // MARK: The notice about the chat template
@@ -423,8 +460,9 @@ final class ChatSessionTests: XCTestCase {
     // MARK: Reasoning
 
     func testReasoningAloneDoesNotReplaceAnAnswer() async throws {
-        for stop in [true, false] {
-            let session = await session(replying("One"), replying("<think>hm", finished: !stop))
+        // The last one is of a model whose template opens the block itself.
+        for (stop, reasoning) in [(true, "<think>hm"), (false, "<think>hm"), (false, "hm</think>")] {
+            let session = await session(replying("One"), replying(reasoning, finished: !stop))
             session.send("first")
             try await eventually { !session.isGenerating }
             session.regenerate()
@@ -435,6 +473,13 @@ final class ChatSessionTests: XCTestCase {
             try await eventually { !session.isGenerating }
             XCTAssertEqual(texts(session), ["first", "One"])
             XCTAssertEqual(session.lastError != nil, !stop)
+        }
+    }
+
+    func testReasoningIsStripped() {
+        for (text, answer) in [("<think>a</think>One", "One"), ("a</think>One", "One"), ("<think>a</think>b</think>One", "One"),
+                               ("One<think>a", "One"), ("<think>a", ""), ("a</think>", ""), ("One", "One")] {
+            XCTAssertEqual(ChatSession.stripReasoning(text), answer, text)
         }
     }
 
@@ -452,30 +497,37 @@ final class ChatSessionTests: XCTestCase {
 
     // MARK: Switches that overlap
 
-    /// Nothing goes out between the old reply's end and the new model.
+    /// Nothing goes out between the old reply's end and what comes next.
     func testNothingIsSentWhileASwitchWaits() async throws {
-        let session = try await busyWithALocalReply()
-        let sent = LocalScript.shared.sent.count
-        var accepted = false
-        let use = try await waiting { await session.use(self.model()) }
-        // Runs once the old reply is over and before the switch goes on: that is queued only
-        // when the reply's task ends, after it has changed `isGenerating`.
-        var hasty: Task<Void, Never>?
-        var early = false
-        withObservationTracking { _ = session.isGenerating } onChange: {
-            MainActor.assumeIsolated {
-                hasty = Task {
-                    early = !session.isGenerating && session.remote == nil
-                    session.regenerate()
-                    accepted = session.send("lost")
+        let switches: [(String, @MainActor (ChatSession) async -> Void)] = [
+            ("use", { await $0.use(self.model()) }), ("load", { await $0.load(self.otherLocal) }), ("unload", { await $0.unload() }),
+        ]
+        for (name, work) in switches {
+            LocalScript.shared.reset()
+            let session = try await busyWithALocalReply()
+            let sent = LocalScript.shared.sent.count
+            let change = try await waiting { await work(session) }
+            // Runs once the old reply is over and before the switch goes on: that is queued only
+            // when the reply's task ends, after it has changed `isGenerating`.
+            var hasty: Task<Void, Never>?
+            var early = false, accepted = false
+            withObservationTracking { _ = session.isGenerating } onChange: {
+                MainActor.assumeIsolated {
+                    hasty = Task {
+                        early = !session.isGenerating && session.loadedModel == self.local
+                        await session.runBenchmark()
+                        session.regenerate()
+                        accepted = session.send("lost")
+                    }
                 }
             }
+            await release(change)
+            await hasty?.value
+            XCTAssertTrue(early, name)
+            XCTAssertFalse(accepted, name)
+            XCTAssertEqual(LocalScript.shared.benchmarks, 0, name)
+            XCTAssertEqual(LocalScript.shared.sent.count, sent, name)
         }
-        await release(use)
-        await hasty?.value
-        XCTAssertTrue(early)
-        XCTAssertFalse(accepted)
-        XCTAssertEqual(LocalScript.shared.sent.count, sent)
     }
 
     func testASecondLoadIsRefusedDuringALoad() async throws {

@@ -9,8 +9,13 @@ struct FileIdentity: Equatable, Sendable {
     /// Set when the file can't be read, so that it is never taken for another, not even itself.
     private let unreadable: UUID?
 
-    init(of url: URL) {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+    /// Equal to nothing, not even itself read again.
+    static var unknown: FileIdentity { FileIdentity(of: nil) }
+
+    init(of url: URL) { self.init(of: Optional(url)) }
+
+    private init(of url: URL?) {
+        let attributes = url.flatMap { try? FileManager.default.attributesOfItem(atPath: $0.path) }
         file = (attributes?[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
         bytes = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
         modified = attributes?[.modificationDate] as? Date

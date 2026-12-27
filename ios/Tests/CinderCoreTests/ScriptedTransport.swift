@@ -1,4 +1,5 @@
 import Foundation
+import XCTest
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -107,13 +108,29 @@ struct TemporaryModel {
         file = ModelFile(url: folder.appendingPathComponent("\(name).gguf"))
         try Data("first".utf8).write(to: file.url)
     }
-    /// The way an import does it: removes the old file and copies another of the same size.
-    func replace() throws {
+    /// Puts another file of the same size in its place, by default with a later date.
+    func replace(sameDate: Bool = false) throws {
+        let files = FileManager.default
+        let date = try XCTUnwrap(files.attributesOfItem(atPath: file.url.path)[.modificationDate] as? Date)
+        // Made while the old one is still there, so the two never share a file number.
         let other = file.url.appendingPathExtension("new")
         try Data("other".utf8).write(to: other)
-        try FileManager.default.removeItem(at: file.url)
-        try FileManager.default.copyItem(at: other, to: file.url)
-        try FileManager.default.removeItem(at: other)
+        try files.setAttributes([.modificationDate: sameDate ? date : date.addingTimeInterval(1)], ofItemAtPath: other.path)
+        try files.removeItem(at: file.url)
+        try files.moveItem(at: other, to: file.url)
+    }
+    /// Writes over the same file, keeping number and date but not the size.
+    func grow() throws {
+        let date = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: file.url.path)[.modificationDate] as? Date)
+        let handle = try FileHandle(forWritingTo: file.url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("more".utf8))
+        try handle.close()
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.url.path)
+    }
+    /// Changes the date alone.
+    func touch() throws {
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: file.url.path)
     }
     func remove() { try? FileManager.default.removeItem(at: file.url.deletingLastPathComponent()) }
 }

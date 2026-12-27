@@ -283,6 +283,11 @@ final class ComputerConnectionTests: XCTestCase {
         XCTAssertFalse(connection.keyWasCleared)
         XCTAssertEqual(connection.keyText, "key-one")
         connection.address = "192.168.1.21"
+        connection.connect()
+        XCTAssertFalse(connection.keyWasCleared)
+        connection.address = "192.168.1.20"
+        connection.address = "192.168.1.21"
+        XCTAssertTrue(connection.keyWasCleared)
         connection.keyText = "key-two"
         XCTAssertFalse(connection.keyWasCleared)
     }
@@ -295,5 +300,40 @@ final class ComputerConnectionTests: XCTestCase {
         XCTAssertEqual(connection.models, ["b"])
         connection.address = "192.168.1.20"
         XCTAssertEqual(connection.keyText, "key-one")
+    }
+
+    /// A key typed on the way and never used takes nothing with it when it is deleted.
+    func testEmptyingAnUnusedKeyLeavesTheSavedOneAlone() async throws {
+        let connection = connection(ScriptedTransport(body: modelList("a")), key: "key-one")
+        await connection.connect()?.value
+        connection.onKeyChanged = { _, _ in XCTFail("no key changed") }
+        connection.address = "192.168.1.21"
+        connection.keyText = "key-two"
+        connection.address = "192.168.1.20"
+        XCTAssertEqual(connection.keyText, "key-two")
+        connection.keyText = ""
+        XCTAssertEqual(keys.saved?.value, "key-one")
+        connection.appeared()
+        XCTAssertEqual(connection.keyText, "key-one")
+    }
+
+    /// A server may list its models without a key and still want one to chat.
+    func testConnectingWithoutAKeyTakesNoneFromTheModelInUse() async throws {
+        let connection = connection(ScriptedTransport(body: modelList("a")))
+        connection.onKeyChanged = { _, _ in XCTFail("no key changed") }
+        await connection.connect()?.value
+        XCTAssertNotNil(connection.connected)
+    }
+
+    /// Blocked and allowed again before the attempt has begun: the task can't start sooner.
+    func testAnOfflineBlinkRightAfterConnectSendsNothing() async throws {
+        let transport = ScriptedTransport(body: modelList("a"))
+        let connection = connection(transport)
+        let attempt = connection.connect()
+        AppSettings.setOffline(true)
+        AppSettings.setOffline(false)
+        await attempt?.value
+        XCTAssertTrue(transport.requests.isEmpty)
+        XCTAssertNil(connection.connected)
     }
 }

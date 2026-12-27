@@ -94,7 +94,7 @@ final class ChatSession {
         peakFootprint = before.footprintBytes
         let options = loadOptions
         let path = model.url.path
-        let owner = ChatOwner.device(model.url, FileIdentity(of: model.url))
+        let file = FileIdentity(of: model.url)
         let result: Result<LlamaEngine, Error> = await Task.detached(priority: .userInitiated) {
             Result { try LlamaEngine.load(path: path, options: options) }
         }.value
@@ -103,7 +103,9 @@ final class ChatSession {
 
         switch result {
         case .success(let engine):
-            takeChat(as: owner)
+            // Replaced meanwhile, there is no telling which file was loaded.
+            let same = FileIdentity(of: model.url) == file
+            takeChat(as: .device(model.url, same ? file : .unknown))
             self.engine = engine
             loadedModel = model
             measurements.append(Measurement(model: model.name, kind: .load(engine.report, before: before, after: after)))
@@ -299,7 +301,11 @@ final class ChatSession {
                 } else if isBlank {
                     self.messages.remove(at: index)
                 }
-                if finished, isBlank || (old != nil && !hasAnswer) { self.lastError = "The model sent an empty reply." }
+                if finished, isBlank {
+                    self.lastError = "The model sent an empty reply."
+                } else if finished, old != nil, !hasAnswer {
+                    self.lastError = "The model sent only its reasoning and no answer, so the last reply stays."
+                }
             }
             self.isGenerating = false
         }
@@ -318,6 +324,10 @@ final class ChatSession {
             } else {
                 result.removeSubrange(open.lowerBound..<result.endIndex)
             }
+        }
+        // Some chat templates open the block themselves, so the reply only closes it.
+        if let close = result.range(of: "</think>", options: .backwards) {
+            result.removeSubrange(result.startIndex..<close.upperBound)
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }

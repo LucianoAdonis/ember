@@ -33,11 +33,15 @@ final class ComputerConnection {
         get { key.text }
         set {
             guard newValue != key.text else { return }
+            let origin = key.origin
             key.text = newValue
-            // Emptying the field removes the saved key too, or it would come back by itself.
-            if newValue.isEmpty, let url, keys.load()?.belongs(to: url) == true { keys.save(nil) }
-            // A model in use there stops sending it too.
-            if newValue.isEmpty, let url { onKeyChanged(url, nil) }
+            // Emptying the field of this address's key removes the saved one too, or it would
+            // come back by itself, and a model in use there stops sending it. A key that was
+            // typed and never used takes nothing with it.
+            if newValue.isEmpty, let url, origin == RemoteAddress.origin(of: url) {
+                if keys.load()?.belongs(to: url) == true { keys.save(nil) }
+                onKeyChanged(url, nil)
+            }
             keyWasCleared = false
             // The list was read with the old key; the new one needs its own Connect.
             cancel()
@@ -53,7 +57,7 @@ final class ComputerConnection {
     private(set) var problem: String?
     /// The key field was emptied by a change of address, not by the person.
     private(set) var keyWasCleared = false
-    /// The server accepted this key, or the person emptied the field (nil).
+    /// The server listed its models with this key, or the person emptied the field (nil).
     @ObservationIgnored var onKeyChanged: (URL, RemoteKey?) -> Void = { _, _ in }
     /// Reads the server's models; the tests put a slower one in its place.
     @ObservationIgnored var listModels: @Sendable (URL, RemoteKey?, any RemoteTransport, Int) async throws -> [String] = {
@@ -113,12 +117,15 @@ final class ComputerConnection {
             attempt = nil
             switch result {
             case .success(let found):
-                // Without a key here, the one saved for another address stays.
-                if used != nil || keys.load()?.belongs(to: url) == true { keys.save(used) }
                 models = found
                 connected = url
                 connectedKey = used
-                onKeyChanged(url, used)
+                // Connecting without a key takes none away: some servers list their models to
+                // anyone and still ask for a key to chat. Emptying the field does that.
+                if let used {
+                    keys.save(used)
+                    onKeyChanged(url, used)
+                }
             case .failure(let error):
                 problem = RemoteEngine.message(for: error)
             }
