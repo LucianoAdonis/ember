@@ -314,55 +314,6 @@ pub async fn list_models(cfg: &EngineConfig) -> Result<Vec<String>> {
     Ok(ids)
 }
 
-/// Fills in a model when none is chosen. Ollama refuses a request that names no model, unlike
-/// the engines that answer with whichever one is loaded.
-async fn with_model(cfg: &EngineConfig, s: &ModelSettings) -> Result<EngineConfig> {
-    let mut cfg = cfg.clone();
-    if cfg.kind != EngineKind::Ollama || !cfg.model_or_default(s).trim().is_empty() {
-        return Ok(cfg);
-    }
-    // Boxed: list_models checks a Bedrock key through chat_once, which comes back here.
-    let models = Box::pin(list_models(&cfg)).await?;
-    cfg.default_model = pick_ollama_model(&models).ok_or_else(|| {
-        Error::Engine(format!(
-            "{} has no chat model on this computer yet. Download one in Ollama, then try again.",
-            cfg.name
-        ))
-    })?;
-    Ok(cfg)
-}
-
-/// The first model that can chat and runs here: never one of Ollama's cloud models, which would
-/// send the conversation away without the user having picked that.
-fn pick_ollama_model(models: &[String]) -> Option<String> {
-    models
-        .iter()
-        .find(|m| {
-            let m = m.to_lowercase();
-            let embeds = ["embed", "minilm", "bge-"].iter().any(|n| m.contains(n));
-            !m.ends_with(":cloud") && !m.ends_with("-cloud") && !embeds
-        })
-        .cloned()
-}
-
-/// Shown when a reply is all reasoning: the length limit ran out before any visible text.
-fn only_thought(cfg: &EngineConfig) -> Error {
-    Error::Engine(format!(
-        "The model used its whole reply thinking and never answered. Turn thinking off for it in {}, raise \"Max reply tokens\" under Studio, Model, or pick another model.",
-        cfg.name
-    ))
-}
-
-fn has_reasoning(message: Option<&Value>) -> bool {
-    // Ollama calls the field `reasoning`; llama.cpp and LM Studio call it `reasoning_content`.
-    ["reasoning", "reasoning_content"].iter().any(|k| {
-        message
-            .and_then(|m| m.get(k))
-            .and_then(Value::as_str)
-            .is_some_and(|t| !t.is_empty())
-    })
-}
-
 fn body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: bool) -> Value {
     if cfg.kind.speaks_messages_api() {
         return messages_body(cfg, msgs, s, stream);
@@ -493,6 +444,55 @@ fn messages_body(
         body["fallbacks"] = json!("default");
     }
     body
+}
+
+/// Fills in a model when none is chosen. Ollama refuses a request that names no model, unlike
+/// the engines that answer with whichever one is loaded.
+async fn with_model(cfg: &EngineConfig, s: &ModelSettings) -> Result<EngineConfig> {
+    let mut cfg = cfg.clone();
+    if cfg.kind != EngineKind::Ollama || !cfg.model_or_default(s).trim().is_empty() {
+        return Ok(cfg);
+    }
+    // Boxed: list_models checks a Bedrock key through chat_once, which comes back here.
+    let models = Box::pin(list_models(&cfg)).await?;
+    cfg.default_model = pick_ollama_model(&models).ok_or_else(|| {
+        Error::Engine(format!(
+            "{} has no chat model on this computer yet. Download one in Ollama, then try again.",
+            cfg.name
+        ))
+    })?;
+    Ok(cfg)
+}
+
+/// The first model that can chat and runs here: never one of Ollama's cloud models, which would
+/// send the conversation away without the user having picked that.
+fn pick_ollama_model(models: &[String]) -> Option<String> {
+    models
+        .iter()
+        .find(|m| {
+            let m = m.to_lowercase();
+            let embeds = ["embed", "minilm", "bge-"].iter().any(|n| m.contains(n));
+            !m.ends_with(":cloud") && !m.ends_with("-cloud") && !embeds
+        })
+        .cloned()
+}
+
+/// Shown when a reply is all reasoning: the length limit ran out before any visible text.
+fn only_thought(cfg: &EngineConfig) -> Error {
+    Error::Engine(format!(
+        "The model used its whole reply thinking and never answered. Turn thinking off for it in {}, raise \"Max reply tokens\" under Studio, Model, or pick another model.",
+        cfg.name
+    ))
+}
+
+fn has_reasoning(message: Option<&Value>) -> bool {
+    // Ollama calls the field `reasoning`; llama.cpp and LM Studio call it `reasoning_content`.
+    ["reasoning", "reasoning_content"].iter().any(|k| {
+        message
+            .and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty())
+    })
 }
 
 /// A finished streamed reply.
