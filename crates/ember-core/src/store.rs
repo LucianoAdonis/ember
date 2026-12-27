@@ -895,14 +895,21 @@ mod tests {
         let path = dir.join("ember.db");
         {
             let mut s = Store::open(&path).unwrap();
-            let c = mia(&s);
+            // Long needles: sealed text is base64, where three letters turn up by chance.
+            let c = s
+                .save_character(Character {
+                    name: "Mia Ravenscroft".into(),
+                    age: 27,
+                    ..Default::default()
+                })
+                .unwrap();
             let chat = s
                 .create_chat(&c.id, "Secret date", &Scenario::default())
                 .unwrap();
             s.add_message(&chat.id, Role::User, "my secret is safe")
                 .unwrap();
             s.add_memory(&c.id, "loves rainy days", "", false).unwrap();
-            s.set_setting("profile", &"Leo").unwrap();
+            s.set_setting("profile", &"Leo Winterbourne").unwrap();
             s.set_setting("app", &"visible").unwrap();
             s.set_passphrase(None, "hunter22").unwrap();
             // New writes are sealed too.
@@ -916,9 +923,9 @@ mod tests {
             "my secret is safe",
             "Secret date",
             "loves rainy days",
-            "Mia",
+            "Mia Ravenscroft",
             "written after",
-            "Leo",
+            "Leo Winterbourne",
         ] {
             let hit = |b: &[u8]| b.windows(needle.len()).any(|w| w == needle.as_bytes());
             assert!(!hit(&raw) && !hit(&wal), "found {needle} in plain text");
@@ -947,7 +954,7 @@ mod tests {
         let s2 = Store::open(&path).unwrap();
         assert_eq!(
             s2.get_setting::<String>("profile").unwrap().as_deref(),
-            Some("Leo")
+            Some("Leo Winterbourne")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
