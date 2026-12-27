@@ -96,6 +96,12 @@ export function ArchetypeTweak({
             />
           ))}
         </div>
+        {c.relationship.stage !== archetype.character.relationship.stage && (
+          <p className="muted small">
+            How you met and the opening messages stay as written. To change them, choose "Change everything" and open Relationship or
+            Greetings.
+          </p>
+        )}
         {error && <div className="error small">{error}</div>}
         <div className="row end">
           <button className="ghost" onClick={onCancel}>
