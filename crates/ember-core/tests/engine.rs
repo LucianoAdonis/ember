@@ -288,3 +288,120 @@ fn trims_user_lines_and_name_prefix() {
         "hey you"
     );
 }
+
+/// Serves `/models` and `/chat/completions`, and hands back each chat request body.
+async fn ollama(
+    models: &'static str,
+    chat: &'static str,
+) -> (
+    EngineConfig,
+    tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 8192];
+            let (head, body) = loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_string();
+                if let Some((h, b)) = text.split_once("\r\n\r\n") {
+                    let len = h
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(str::to_string)
+                        })
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if b.len() >= len {
+                        break (h.to_string(), b.to_string());
+                    }
+                }
+                assert!(n > 0, "request ended early");
+            };
+            let reply = if head.contains("/models") {
+                models
+            } else {
+                let _ = tx.send(serde_json::from_str(&body).unwrap());
+                chat
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let cfg = EngineConfig {
+        kind: EngineKind::Ollama,
+        name: "Ollama".into(),
+        ..cfg(format!("http://{addr}/v1"))
+    };
+    (cfg, rx)
+}
+
+const HELLO: &str = r#"{"choices":[{"message":{"content":"Hello"},"finish_reason":"stop"}]}"#;
+
+#[tokio::test]
+async fn ollama_gets_a_local_chat_model_and_no_thinking() {
+    let models = r#"{"data":[{"id":"aya:cloud"},{"id":"gpt-oss:120b-cloud"},{"id":"all-minilm:latest"},{"id":"mxbai-embed-large"},{"id":"qwen3.5:9b"}]}"#;
+    let (c, mut sent) = ollama(models, HELLO).await;
+    let hi = [ChatMessage::new("user", "hi")];
+    let out = engine::chat_once(&c, &hi, &ModelSettings::default())
+        .await
+        .unwrap();
+    assert_eq!(out, "Hello");
+    let body = sent.recv().await.unwrap();
+    assert_eq!(body["model"], "qwen3.5:9b");
+    assert_eq!(body["reasoning_effort"], "none");
+
+    // A chosen model is left alone.
+    let s = ModelSettings {
+        model: "aya:cloud".into(),
+        ..Default::default()
+    };
+    engine::chat_once(&c, &hi, &s).await.unwrap();
+    assert_eq!(sent.recv().await.unwrap()["model"], "aya:cloud");
+}
+
+#[tokio::test]
+async fn ollama_without_models_says_so() {
+    let (c, _sent) = ollama(r#"{"data":null}"#, HELLO).await;
+    let e = engine::chat_once(
+        &c,
+        &[ChatMessage::new("user", "hi")],
+        &ModelSettings::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("no chat model"), "{e}");
+}
+
+#[tokio::test]
+async fn a_reply_that_is_only_thinking_is_explained() {
+    let hi = [ChatMessage::new("user", "hi")];
+    let once = serve(
+        r#"{"choices":[{"message":{"content":"","reasoning_content":"Let me plan"},"finish_reason":"length"}]}"#,
+        "application/json",
+    )
+    .await;
+    let e = engine::chat_once(&cfg(once), &hi, &ModelSettings::default())
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("thinking"), "{e}");
+    let sse =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning\":\"Let me plan\"}}]}\n\n\
+               data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n\
+               data: [DONE]\n\n";
+    let url = serve(sse, "text/event-stream").await;
+    let e = engine::chat_stream(&cfg(url), &hi, &ModelSettings::default(), |_| {}, || false)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("thinking"), "{e}");
+}

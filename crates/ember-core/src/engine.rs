@@ -314,6 +314,55 @@ pub async fn list_models(cfg: &EngineConfig) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// Fills in a model when none is chosen. Ollama refuses a request that names no model, unlike
+/// the engines that answer with whichever one is loaded.
+async fn with_model(cfg: &EngineConfig, s: &ModelSettings) -> Result<EngineConfig> {
+    let mut cfg = cfg.clone();
+    if cfg.kind != EngineKind::Ollama || !cfg.model_or_default(s).trim().is_empty() {
+        return Ok(cfg);
+    }
+    // Boxed: list_models checks a Bedrock key through chat_once, which comes back here.
+    let models = Box::pin(list_models(&cfg)).await?;
+    cfg.default_model = pick_ollama_model(&models).ok_or_else(|| {
+        Error::Engine(format!(
+            "{} has no chat model on this computer yet. Download one in Ollama, then try again.",
+            cfg.name
+        ))
+    })?;
+    Ok(cfg)
+}
+
+/// The first model that can chat and runs here: never one of Ollama's cloud models, which would
+/// send the conversation away without the user having picked that.
+fn pick_ollama_model(models: &[String]) -> Option<String> {
+    models
+        .iter()
+        .find(|m| {
+            let m = m.to_lowercase();
+            let embeds = ["embed", "minilm", "bge-"].iter().any(|n| m.contains(n));
+            !m.ends_with(":cloud") && !m.ends_with("-cloud") && !embeds
+        })
+        .cloned()
+}
+
+/// Shown when a reply is all reasoning: the length limit ran out before any visible text.
+fn only_thought(cfg: &EngineConfig) -> Error {
+    Error::Engine(format!(
+        "The model used its whole reply thinking and never answered. Turn thinking off for it in {}, raise \"Max reply tokens\" under Studio, Model, or pick another model.",
+        cfg.name
+    ))
+}
+
+fn has_reasoning(message: Option<&Value>) -> bool {
+    // Ollama calls the field `reasoning`; llama.cpp and LM Studio call it `reasoning_content`.
+    ["reasoning", "reasoning_content"].iter().any(|k| {
+        message
+            .and_then(|m| m.get(k))
+            .and_then(Value::as_str)
+            .is_some_and(|t| !t.is_empty())
+    })
+}
+
 fn body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: bool) -> Value {
     if cfg.kind.speaks_messages_api() {
         return messages_body(cfg, msgs, s, stream);
@@ -333,7 +382,7 @@ fn body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: boo
             "stop": s.stop.iter().take(4).collect::<Vec<_>>(),
         });
     }
-    json!({
+    let mut body = json!({
         "model": model,
         "messages": msgs,
         "stream": stream,
@@ -345,7 +394,13 @@ fn body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: boo
         "repetition_penalty": s.repeat_penalty,
         "max_tokens": s.max_tokens,
         "stop": s.stop,
-    })
+    });
+    if matches!(cfg.kind, EngineKind::Ollama | EngineKind::LlamaCpp) {
+        // Thinking counts against max_tokens, so a reasoning model (Qwen 3.5) can use up a
+        // chat-sized limit before it says a word. Both engines accept "none" for every model.
+        body["reasoning_effort"] = json!("none");
+    }
+    body
 }
 
 /// Normalizes a prompt into the shape every chat template accepts: at most one system
@@ -484,6 +539,7 @@ where
             cfg.name
         )));
     }
+    let cfg = &with_model(cfg, settings).await?;
     let messages_api = cfg.kind.speaks_messages_api();
     let req = if messages_api {
         messages_api_request(cfg, client_for(cfg, None)?.post(cfg.messages_url()))
@@ -538,8 +594,12 @@ where
             &mut on_token,
         )?;
     }
+    let text = clean_reply(&st.full);
+    if text.is_empty() && st.truncated && (st.reasoned || !st.full.trim().is_empty()) {
+        return Err(only_thought(cfg));
+    }
     Ok(Streamed {
-        text: clean_reply(&st.full),
+        text,
         truncated: st.truncated,
     })
 }
@@ -549,6 +609,8 @@ struct StreamState {
     full: String,
     shown: usize,
     truncated: bool,
+    /// The engine sent reasoning in its own field.
+    reasoned: bool,
 }
 
 impl StreamState {
@@ -615,6 +677,7 @@ impl StreamState {
                 ""
             }
         } else {
+            self.reasoned |= has_reasoning(v.pointer("/choices/0/delta"));
             v.pointer("/choices/0/delta/content")
                 .and_then(Value::as_str)
                 .unwrap_or("")
@@ -736,6 +799,7 @@ pub async fn chat_once(
             cfg.name
         )));
     }
+    let cfg = &with_model(cfg, settings).await?;
     let http = client_for(cfg, Some(Duration::from_secs(300)))?;
     let req = if cfg.kind.speaks_messages_api() {
         messages_api_request(cfg, http.post(cfg.messages_url()))
@@ -773,11 +837,22 @@ pub async fn chat_once(
             .unwrap_or_default();
         return Ok(clean_reply(&text));
     }
-    let text = v
+    let raw = v
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .unwrap_or("");
-    Ok(clean_reply(text))
+    let text = clean_reply(raw);
+    let cut = v
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        == Some("length");
+    if text.is_empty()
+        && cut
+        && (has_reasoning(v.pointer("/choices/0/message")) || !raw.trim().is_empty())
+    {
+        return Err(only_thought(cfg));
+    }
+    Ok(text)
 }
 
 /// Removes `<think>…</think>` / `<thinking>…</thinking>` reasoning from a reply.

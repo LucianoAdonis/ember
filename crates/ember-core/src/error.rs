@@ -10,7 +10,7 @@ pub enum Error {
     NotFound(String),
     #[error("database error: {0}")]
     Db(#[from] rusqlite::Error),
-    #[error("engine error: {0}")]
+    #[error("{0}")]
     Engine(String),
     #[error("{}", http_text(.0))]
     Http(#[from] reqwest::Error),

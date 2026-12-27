@@ -8,7 +8,7 @@ type Status = { state: "idle" | "checking" | "ok" | "fail"; detail?: string; mod
 
 const HELP: Record<string, string> = {
   lmStudio: "Start the server in LM Studio (Developer tab), default port 1234.",
-  ollama: "Ollama serves on port 11434 as soon as it is running.",
+  ollama: "Ollama serves on port 11434 as soon as it is running. Leave the model empty to use the first one you have.",
   llamaCpp: "Run llama-server -m model.gguf --port 8080.",
   koboldCpp: "KoboldCpp serves an OpenAI-compatible API on port 5001.",
   mlx: "On a Mac: pip install mlx-lm, then mlx_lm.server --model <repo> --port 8081.",

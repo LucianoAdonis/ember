@@ -6,6 +6,7 @@ import Studio from "./pages/Studio";
 import ChatPage from "./pages/Chat";
 import Engines from "./pages/Engines";
 import Settings from "./pages/Settings";
+import { adoptRunningEngine } from "./lib/firstEngine";
 import AgeGate from "./components/AgeGate";
 import Unlock from "./components/Unlock";
 
@@ -40,6 +41,7 @@ export default function App() {
           const next = { ...settings, adultConfirmed: true };
           await api.saveSettings(next);
           setSettings(next);
+          adoptRunningEngine().then((s) => s && setSettings(s));
         }}
       />
     );
