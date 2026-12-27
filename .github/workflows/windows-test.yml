@@ -1,10 +1,11 @@
 name: Windows test
-# Builds Ember on a clean Windows machine and checks it there, including a chat with a real Ollama.
+# Builds Ember on a clean Windows machine and checks it there: data from version 0.3.0, locked and
+# read-only files, deleting, and a chat with a real Ollama. All data is made up.
 # Uploads nothing: no artifacts, no caches, no release. Results are only in the log.
 on:
   push:
     # Runs when this file is pushed to the branch, not on every later commit.
-    branches: [claude/ember-windows-fixes]
+    branches: [claude/ember-combined]
     paths: [.github/workflows/windows-test.yml]
   workflow_dispatch:
 
@@ -27,6 +28,8 @@ jobs:
       OLLAMA_VERSION: v0.40.26
       OLLAMA_SHA256: 29af00634c3e9122d0c48bc4973b96b5a1fd62ce359b0a25043c36c522bfc891
       MODEL: qwen3.5:0.8b
+      # The commit of tag v0.3.0.
+      OLD_VERSION: d102573b532afbf65be731bcb685aa23cc125522dd22e4cf5cef5dda84f65e85
     steps:
       # actions/checkout can't read SHA-256 repositories, so fetch with plain git.
       - name: Checkout
@@ -46,13 +49,41 @@ jobs:
       - run: pnpm install --frozen-lockfile
 
       - name: Core tests
-        run: cargo test -p ember-core
+        run: cargo test -p ember-core --no-fail-fast
+
+      # From here on, a failed step doesn't stop the ones that can still tell something.
+      - name: Make data with version 0.3.0
+        id: old
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          git fetch --depth 1 -q origin "$OLD_VERSION"
+          git worktree add -q --detach "$RUNNER_TEMP/v030" "$OLD_VERSION"
+          mkdir -p "$RUNNER_TEMP/v030/crates/ember-core/examples"
+          cp .github/windows-test/write_030.rs "$RUNNER_TEMP/v030/crates/ember-core/examples/"
+          cd "$RUNNER_TEMP/v030"
+          cargo run --locked -p ember-core --example write_030 -- "$RUNNER_TEMP/data030"
+
+      - name: Upgrade it, lock it, delete from it, erase it
+        if: ${{ !cancelled() && steps.old.outcome == 'success' }}
+        env:
+          EMBER_030_DIR: ${{ runner.temp }}\data030
+        run: cargo test -p ember-core --test from_030 -- --ignored --skip the_app
 
       - name: Build Ember Test
+        id: build
+        if: ${{ !cancelled() }}
         run: pnpm tauri build --no-bundle -c src-tauri/tauri.test.conf.json
 
-      - name: Start it, then start it again
+      - name: Start it with data from 0.3.0, then start it again
+        if: ${{ steps.build.outcome == 'success' && steps.old.outcome == 'success' && !cancelled() }}
+        env:
+          EMBER_APP_DB: ${{ runner.temp }}\app\ember.db
         run: |
+          $ErrorActionPreference = 'Stop'
+          $data = "$env:APPDATA\io.github.lucianoadonis.ember.test"
+          New-Item -ItemType Directory $data | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\data030\plain.db" "$data\ember.db"
           $exe = Resolve-Path target\release\ember-app.exe
           $first = Start-Process $exe -PassThru
           Start-Sleep 20
@@ -65,8 +96,14 @@ jobs:
           if ($first.HasExited) { throw 'The first copy closed when the second one started.' }
           Stop-Process -Id $first.Id -Force
           'The app stays open, and starting it again does not open a second copy.'
+          $first.WaitForExit()
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\app" | Out-Null
+          Copy-Item "$data\ember.db*" "$env:RUNNER_TEMP\app"
+          cargo test -p ember-core --test from_030 -- --ignored the_app
 
       - name: Start Ollama with a small thinking model
+        id: ollama
+        if: ${{ !cancelled() }}
         run: |
           $ErrorActionPreference = 'Stop'
           $zip = Join-Path $env:RUNNER_TEMP 'ollama.zip'
@@ -81,6 +118,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Could not download the model.' }
 
       - name: Chat with it through Ember's engine code
+        if: ${{ !cancelled() && steps.ollama.outcome == 'success' }}
         env:
           EMBER_LIVE_OLLAMA: http://127.0.0.1:11434/v1
         run: cargo test -p ember-core --test live_ollama -- --ignored --nocapture
