@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import type { View } from "../App";
+import { ArchetypeGallery, ArchetypeTweak } from "../components/Archetypes";
 import Avatar from "../components/Avatar";
 import CreateWithAI from "../components/CreateWithAI";
 import { api, errorText } from "../lib/api";
-import type { Character } from "../lib/types";
+import type { Archetype, Character } from "../lib/types";
 
 function readFile(file: File): Promise<{ bytes: number[]; dataUrl: string | null }> {
   return new Promise((resolve, reject) => {
@@ -24,6 +25,8 @@ export default function Characters({ go }: { go: (v: View) => void }) {
   const [list, setList] = useState<Character[] | null>(null);
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
+  const [picked, setPicked] = useState<Archetype | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   const load = () => api.listCharacters().then(setList).catch((e) => setError(errorText(e)));
@@ -50,9 +53,10 @@ export default function Characters({ go }: { go: (v: View) => void }) {
           <h1>Characters</h1>
           <p className="muted">Pick someone to talk to, or create a new character.</p>
         </div>
-        <div className="row">
+        <div className="row wrap">
           <button onClick={() => fileRef.current?.click()}>Import card</button>
           <button onClick={() => go({ page: "studio" })}>New from scratch</button>
+          {!!list?.length && <button onClick={() => setBrowsing(true)}>Ready-made</button>}
           <button className="primary" onClick={() => setCreating(true)}>
             ✦ Create with AI
           </button>
@@ -79,14 +83,41 @@ export default function Characters({ go }: { go: (v: View) => void }) {
           }}
         />
       )}
-      {list && list.length === 0 && (
-        <div className="empty">
-          <p>No characters yet.</p>
-          <p className="muted">
-            Describe someone and let AI write the whole character, build one from scratch, or import a Character Card (PNG or JSON)
-            from SillyTavern, chub and similar sites.
-          </p>
+      {browsing && (
+        <div className="modal-back">
+          <div className="modal wide">
+            <h2>Start from a ready-made character</h2>
+            <p className="muted small">Pick a type. You can change the name, pronouns, personality and everything else.</p>
+            <ArchetypeGallery
+              onPick={(a) => {
+                setBrowsing(false);
+                setPicked(a);
+              }}
+            />
+            <div className="row end">
+              <button className="ghost" onClick={() => setBrowsing(false)}>
+                Cancel
+              </button>
+            </div>
+          </div>
         </div>
+      )}
+      {picked && (
+        <ArchetypeTweak
+          archetype={picked}
+          onCancel={() => setPicked(null)}
+          onStart={(c) => go({ page: "chat", characterId: c.id })}
+          onStudio={(c) => go({ page: "studio", draft: c })}
+        />
+      )}
+      {list && list.length === 0 && (
+        <>
+          <p className="empty-intro">
+            No characters yet. Pick a type below and make it yours, describe someone to AI, build one from scratch, or import a
+            Character Card (PNG or JSON) from SillyTavern, chub and similar sites.
+          </p>
+          <ArchetypeGallery onPick={setPicked} />
+        </>
       )}
       <div className="grid">
         {list?.map((c) => (

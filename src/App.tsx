@@ -90,7 +90,7 @@ export default function App() {
             🔒 Lock vault
           </button>
         )}
-        <div className="sidebar-foot">{inTauri ? "Stays on this computer unless you pick a cloud engine" : "Browser preview (demo data)"}</div>
+        <div className="sidebar-foot">{inTauri ? "Stays on this computer unless an engine runs elsewhere" : "Browser preview (demo data)"}</div>
       </aside>
       <main className="main">
         {view.page === "characters" && <Characters go={setView} />}

@@ -1,7 +1,9 @@
 mod commands;
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use ember_core::store::Store;
 use tauri::Manager;
@@ -9,6 +11,8 @@ use tauri::Manager;
 pub struct AppState {
     pub store: Mutex<Store>,
     pub cancel: AtomicBool,
+    /// Context size each engine and model reported, and when it was asked.
+    pub loaded: Mutex<HashMap<String, (Instant, Option<u32>)>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -34,6 +38,7 @@ pub fn run() {
             app.manage(AppState {
                 store: Mutex::new(store),
                 cancel: AtomicBool::new(false),
+                loaded: Mutex::new(HashMap::new()),
             });
             Ok(())
         })
@@ -43,8 +48,11 @@ pub fn run() {
             commands::vault_lock,
             commands::vault_set_passphrase,
             commands::vault_disable,
+            commands::export_everything,
+            commands::erase_everything,
             commands::cloud_presets,
             commands::save_character_defaults,
+            commands::list_archetypes,
             commands::generate_character,
             commands::refine_character,
             commands::rate_message,
@@ -61,6 +69,8 @@ pub fn run() {
             commands::save_engines,
             commands::engine_presets,
             commands::engine_models,
+            commands::engine_destination,
+            commands::character_destination,
             commands::list_characters,
             commands::get_character,
             commands::new_character,
@@ -72,6 +82,7 @@ pub fn run() {
             commands::create_chat,
             commands::update_chat,
             commands::delete_chat,
+            commands::rated_in_chat,
             commands::list_messages,
             commands::edit_message,
             commands::delete_message,
@@ -85,6 +96,9 @@ pub fn run() {
             commands::suggest_replies,
             commands::preview_reply,
             commands::list_memories,
+            commands::list_past_memories,
+            commands::restore_memory,
+            commands::context_report,
             commands::add_memory,
             commands::update_memory,
             commands::delete_memory,

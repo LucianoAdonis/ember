@@ -58,6 +58,8 @@ export interface Personality {
   dislikes: string[];
 }
 
+export type SliderKey = Exclude<keyof Personality, "traits" | "likes" | "dislikes" | "custom">;
+
 export interface CustomSlider {
   name: string;
   low: string;
@@ -71,6 +73,8 @@ export interface Consistency {
   memorySlots: number;
   summaries: boolean;
   recallWindow: number;
+  /** Percent of the context kept for what is brought back from memory. */
+  memoryShare: number;
 }
 
 export interface Learned {
@@ -159,6 +163,16 @@ export interface Character {
   updatedAt: string;
 }
 
+/** A ready-made character to start from; `character` is complete but not saved. */
+export interface Archetype {
+  id: string;
+  title: string;
+  blurb: string;
+  /** The personality sliders that matter most for this one. */
+  knobs: SliderKey[];
+  character: Character;
+}
+
 export interface Scenario {
   title: string;
   location: string;
@@ -194,9 +208,40 @@ export interface Memory {
   category: string;
   pinned: boolean;
   createdAt: string;
+  /** The user message it was learned from; null when the user wrote or edited it. */
+  sourceMessageId: string | null;
+  /** When it stopped being true, for past memories. */
+  retiredAt: string | null;
+}
+
+/** What went into the prompt for the latest reply. Sizes are estimated tokens. */
+export interface ChatContext {
+  window: number;
+  reply: number;
+  sheet: number;
+  pinned: number;
+  summary: number;
+  background: number;
+  recent: number;
+  recentMessages: number;
+  olderMessages: number;
+  sheetTrimmed: boolean;
+  memoryIds: string[];
+  moments: { messageId: string; date: string | null; text: string }[];
+  setWindow: number;
+  /** The context the engine loaded the model with, when it says. */
+  loadedWindow: number | null;
+  engineName: string;
 }
 
 export const MEMORY_CATEGORIES = ["about you", "relationship", "events", "preferences", "promises"];
+
+/** What deleting a chat should tell about rated replies. */
+export interface RatedInChat {
+  here: number;
+  /** Ratings of replies deleted before Ember recorded their chat. */
+  unplaced: number;
+}
 
 export interface Feedback {
   id: string;
@@ -227,6 +272,13 @@ export interface EngineConfig {
   apiKey: string;
   defaultModel: string;
   region: string;
+}
+
+/** Where messages go, judged by the engine's address and the model's name. */
+export interface Destination {
+  place: "thisComputer" | "network" | "internet";
+  name: string;
+  host: string;
 }
 
 export interface AppSettings {

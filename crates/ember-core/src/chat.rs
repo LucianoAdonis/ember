@@ -90,18 +90,21 @@ impl Message {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Memory {
     pub id: String,
     pub character_id: String,
     pub text: String,
     /// "about you", "relationship", "events", "preferences", or anything the user types.
-    #[serde(default)]
     pub category: String,
-    /// Pinned memories are in every prompt.
+    /// Pinned memories are in every prompt, and only the user changes them.
     pub pinned: bool,
     pub created_at: String,
+    /// The user message it was learned from; empty when the user wrote or edited it.
+    pub source_message_id: Option<String>,
+    /// Set when it stopped being true. Past memories stay out of prompts but can be restored.
+    pub retired_at: Option<String>,
 }
 
 pub const MEMORY_CATEGORIES: &[&str] = &[

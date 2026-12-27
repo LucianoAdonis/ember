@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Ready-made characters:** twelve archetypes to start from, with a short form to change the name, age, pronouns,
+  relationship and main sliders before chatting. Everything stays editable in the studio.
+- **Memory:** she finds the exact moment you're asking about, even hundreds of messages back, and quotes it to
+  herself with its date. Memories that have nothing to do with the conversation stay out of the way.
+- **Context:** the character, story, memories and recent chat each get a share, so nothing crowds out the rest.
+  Prompts mostly stay the same from one reply to the next, which lets local engines answer sooner in long chats.
+- **Right size:** Ember asks the engine how much context the model was loaded with, and says so when it's less than
+  the studio setting. Before, the engine cut the prompt without a word.
+- **See it:** a panel in the chat shows what went into the latest reply. The studio has a choice between more recent
+  chat and more memories.
+- **Safer:** corrected facts move to "No longer true" instead of being overwritten; pinned memories are never changed
+  for you; rewinding a chat undoes what was learned from it; branches keep the story so far.
+- **What she notes:** small local models keep to what you said about yourself, instead of also noting her own lines.
+
 ## 0.3.0
 
 - **Updates:** Settings → Updates checks GitHub for a new signed release and installs it.

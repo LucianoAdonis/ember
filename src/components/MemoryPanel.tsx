@@ -4,8 +4,21 @@ import type { Memory } from "../lib/types";
 import { MEMORY_CATEGORIES } from "../lib/types";
 
 /** Everything a character remembers: search, filter by category, edit, pin, forget. */
-export default function MemoryPanel({ characterId, name, refreshKey }: { characterId: string; name: string; refreshKey: number }) {
+export default function MemoryPanel({
+  characterId,
+  name,
+  refreshKey,
+  used,
+}: {
+  characterId: string;
+  name: string;
+  refreshKey: number;
+  /** Ids of the memories that went into the latest reply. */
+  used: string[];
+}) {
   const [memories, setMemories] = useState<Memory[]>([]);
+  const [past, setPast] = useState<Memory[]>([]);
+  const [showPast, setShowPast] = useState(false);
   const [query, setQuery] = useState("");
   const [cat, setCat] = useState<string>("");
   const [editing, setEditing] = useState<string | null>(null);
@@ -14,7 +27,13 @@ export default function MemoryPanel({ characterId, name, refreshKey }: { charact
   const [newCat, setNewCat] = useState("about you");
   const [error, setError] = useState("");
 
-  const load = () => api.listMemories(characterId).then(setMemories).catch((e) => setError(errorText(e)));
+  const load = () =>
+    Promise.all([api.listMemories(characterId), api.listPastMemories(characterId)])
+      .then(([now, before]) => {
+        setMemories(now);
+        setPast(before);
+      })
+      .catch((e) => setError(errorText(e)));
   useEffect(() => {
     load();
   }, [characterId, refreshKey]);
@@ -45,7 +64,7 @@ export default function MemoryPanel({ characterId, name, refreshKey }: { charact
       <h3>
         Memories <span className="muted small">{memories.length}</span>
       </h3>
-      <p className="muted small">What {name} remembers. Added as you talk; pinned ones are in every reply.</p>
+      <p className="muted small">What {name} remembers. Added as you talk. Pinned ones are in every reply; the others when they fit what you're saying.</p>
       <input className="search" placeholder="Search memories" value={query} onChange={(e) => setQuery(e.target.value)} />
       <div className="cat-chips">
         <button className={!cat ? "active" : ""} onClick={() => setCat("")}>
@@ -100,13 +119,14 @@ export default function MemoryPanel({ characterId, name, refreshKey }: { charact
               >
                 {m.text}
                 {m.category && <em className="memory-cat">{m.category}</em>}
+                {!m.pinned && used.includes(m.id) && <em className="memory-used">In the latest reply</em>}
               </span>
               <button
                 className="ghost x"
                 aria-label="Forget"
                 title="Forget"
                 onClick={async () => {
-                  await api.deleteMemory(m.id);
+                  await api.deleteMemory(m.id).catch((e) => setError(errorText(e)));
                   load();
                 }}
               >
@@ -117,6 +137,40 @@ export default function MemoryPanel({ characterId, name, refreshKey }: { charact
         )}
         {shown.length === 0 && <p className="muted small">{memories.length ? "Nothing matches." : "Nothing yet."}</p>}
       </div>
+      {past.length > 0 && (
+        <>
+          <button className="ghost story-head small" onClick={() => setShowPast(!showPast)} aria-expanded={showPast}>
+            {showPast ? "▾" : "▸"} No longer true ({past.length})
+          </button>
+          {showPast &&
+            past.map((m) => (
+              <div key={m.id} className="memory past">
+                <span className="memory-text">{m.text}</span>
+                <button
+                  className="ghost small"
+                  title="This is still true"
+                  onClick={async () => {
+                    await api.restoreMemory(m.id);
+                    load();
+                  }}
+                >
+                  Restore
+                </button>
+                <button
+                  className="ghost x"
+                  aria-label="Delete for good"
+                  title="Delete for good"
+                  onClick={async () => {
+                    await api.deleteMemory(m.id);
+                    load();
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+        </>
+      )}
       <div className="memory-add">
         <input value={newText} placeholder="Add a memory" onChange={(e) => setNewText(e.target.value)} onKeyDown={(e) => e.key === "Enter" && add()} />
         <select value={newCat} onChange={(e) => setNewCat(e.target.value)}>

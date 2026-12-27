@@ -52,6 +52,27 @@ pub struct Character {
     pub updated_at: String,
 }
 
+impl Character {
+    /// Only what "Use as defaults" carries over: sliders, voice, content, consistency and model
+    /// settings. Never who the character is (name, job, looks, story, likes) or what they
+    /// learned from chats.
+    pub fn into_defaults(self) -> Self {
+        Self {
+            personality: Personality {
+                traits: Vec::new(),
+                likes: Vec::new(),
+                dislikes: Vec::new(),
+                ..self.personality
+            },
+            speech: self.speech,
+            content: self.content,
+            consistency: self.consistency,
+            model: self.model,
+            ..Default::default()
+        }
+    }
+}
+
 impl Default for Character {
     fn default() -> Self {
         Self {
@@ -181,6 +202,9 @@ pub struct Consistency {
     pub summaries: bool,
     /// How many recent messages are scanned for memory and lore keywords.
     pub recall_window: u32,
+    /// Share of the context, in percent, kept for what is brought back from memory. The rest
+    /// is recent chat.
+    pub memory_share: u32,
 }
 
 impl Default for Consistency {
@@ -191,6 +215,7 @@ impl Default for Consistency {
             memory_slots: 12,
             summaries: true,
             recall_window: 6,
+            memory_share: 15,
         }
     }
 }

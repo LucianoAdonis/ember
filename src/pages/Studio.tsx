@@ -81,7 +81,11 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
   async function remove() {
     if (!c!.id) return go({ page: "characters" });
     if (!window.confirm(`Delete ${c!.name} and all their chats and memories?`)) return;
-    await api.deleteCharacter(c!.id);
+    try {
+      await api.deleteCharacter(c!.id);
+    } catch (e) {
+      return setError(errorText(e));
+    }
     go({ page: "characters" });
   }
 
@@ -463,8 +467,18 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
               <p className="muted small">
                 How {c.name || "the character"} stays consistent over months. Memories themselves are in the chat's side panel.
               </p>
+              <Select
+                label="When the context is full, make room for"
+                value={String(c.consistency.memoryShare <= 10 ? 8 : c.consistency.memoryShare >= 20 ? 25 : 15)}
+                onChange={(v) => sub("consistency", { memoryShare: Number(v) })}
+                options={[
+                  { value: "8", label: "More of the recent chat" },
+                  { value: "15", label: "Both (recommended)" },
+                  { value: "25", label: "More memories and past moments" },
+                ]}
+              />
               <Slider
-                label="Memories per reply (besides pinned)"
+                label="Most memories per reply (besides pinned)"
                 min={0}
                 max={40}
                 value={c.consistency.memorySlots}
@@ -547,7 +561,7 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
                   max={1048576}
                   step={1024}
                   onChange={(v) => sub("model", { contextTokens: v })}
-                  hint="Match the context the model is loaded with."
+                  hint="Up to what the model is loaded with. Ember uses less by itself if the engine reports less."
                 />
               </div>
             </>

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Area, Select, Slider, Text } from "../components/Fields";
 import { api, errorText } from "../lib/api";
 import Updates from "../components/Updates";
+import YourData from "../components/YourData";
 import type { AppSettings, UserProfile, VaultStatus } from "../lib/types";
 
 export default function Settings({
@@ -86,10 +87,13 @@ export default function Settings({
 
       <Vault vault={vault} onVault={onVault} />
 
+      <YourData vaultOn={vault.enabled} />
+
       <h3 className="section">Defaults for new companions</h3>
       <p className="muted small">
         Open any character in the studio and press "Use as defaults" to make its sliders, voice, content and model settings the
-        starting point for every new companion.
+        starting point for every new companion. Version 0.3.0 also kept a copy of the whole character there, liked replies
+        included. Pressing it again, or resetting here, removes that copy.
       </p>
       <button
         onClick={async () => {

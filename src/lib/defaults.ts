@@ -1,4 +1,4 @@
-import type { Character, Personality, Scenario } from "./types";
+import type { Character, RelationshipStage, Scenario, SliderKey } from "./types";
 
 export function blankCharacter(): Character {
   return {
@@ -67,7 +67,7 @@ export function blankCharacter(): Character {
       maxTokens: 400,
       contextTokens: 8192,
     },
-    consistency: { reminder: "", autoReminder: true, memorySlots: 12, summaries: true, recallWindow: 6 },
+    consistency: { reminder: "", autoReminder: true, memorySlots: 12, summaries: true, recallWindow: 6, memoryShare: 15 },
     learned: { styleNotes: "", likedExamples: [], useLikedExamples: true },
     lore: [],
     greetings: [],
@@ -79,8 +79,6 @@ export function blankCharacter(): Character {
     updatedAt: "",
   };
 }
-
-type SliderKey = Exclude<keyof Personality, "traits" | "likes" | "dislikes" | "custom">;
 
 export const PERSONALITY_SLIDERS: { key: SliderKey; label: string; low: string; high: string }[] = [
   { key: "warmth", label: "Warmth", low: "Cool, guarded", high: "Affectionate" },
@@ -169,3 +167,13 @@ export const blankScenario = (): Scenario => ({
 });
 
 export const STAGES = ["strangers", "acquaintances", "friends", "dating", "partners", "married"] as const;
+
+/** Affection and trust that fit each stage, used when a starting stage is picked. */
+export const STAGE_LEVELS: Record<RelationshipStage, { affection: number; trust: number }> = {
+  strangers: { affection: 40, trust: 30 },
+  acquaintances: { affection: 50, trust: 45 },
+  friends: { affection: 65, trust: 70 },
+  dating: { affection: 70, trust: 60 },
+  partners: { affection: 85, trust: 85 },
+  married: { affection: 90, trust: 90 },
+};

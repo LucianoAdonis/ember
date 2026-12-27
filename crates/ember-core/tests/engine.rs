@@ -327,6 +327,8 @@ async fn ollama(
             };
             let reply = if head.contains("/models") {
                 models
+            } else if head.contains("/api/ps") {
+                r#"{"models":[{"name":"other:7b","context_length":2048},{"name":"gemma3:4b","context_length":8192}]}"#
             } else {
                 let _ = tx.send(serde_json::from_str(&body).unwrap());
                 chat
@@ -368,6 +370,15 @@ async fn ollama_gets_a_local_chat_model_and_no_thinking() {
     };
     engine::chat_once(&c, &hi, &s).await.unwrap();
     assert_eq!(sent.recv().await.unwrap()["model"], "aya:cloud");
+}
+
+/// The context size has to be that of the model that will answer, not of another loaded one.
+#[tokio::test]
+async fn ollama_context_is_that_of_the_model_it_will_use() {
+    let models = r#"{"data":[{"id":"aya:cloud"},{"id":"other:7b"},{"id":"gemma3:4b"}]}"#;
+    let (c, _sent) = ollama(models, HELLO).await;
+    let size = engine::loaded_context(&c, &ModelSettings::default()).await;
+    assert_eq!(size, Some(8192));
 }
 
 #[tokio::test]

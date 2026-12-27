@@ -2,8 +2,11 @@ import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import type {
   AppSettings,
+  Archetype,
   Character,
   Chat,
+  ChatContext,
+  Destination,
   EngineConfig,
   Feedback,
   Memory,
@@ -13,6 +16,7 @@ import type {
   StreamEvent,
   UserProfile,
   VaultStatus,
+  RatedInChat,
 } from "./types";
 import { mockInvoke, mockListen } from "./mock";
 
@@ -44,6 +48,8 @@ export const api = {
   vaultSetPassphrase: (current: string | null, passphrase: string) =>
     call<void>("vault_set_passphrase", { current, passphrase }),
   vaultDisable: (passphrase: string) => call<void>("vault_disable", { passphrase }),
+  exportEverything: () => call<string>("export_everything"),
+  eraseEverything: () => call<void>("erase_everything"),
 
   getSettings: () => call<AppSettings>("get_settings"),
   saveSettings: (value: AppSettings) => call<void>("save_settings", { value }),
@@ -54,12 +60,15 @@ export const api = {
   saveEngines: (value: EngineConfig[]) => call<void>("save_engines", { value }),
   enginePresets: () => call<EngineConfig[]>("engine_presets"),
   cloudPresets: () => call<EngineConfig[]>("cloud_presets"),
+  engineDestination: (value: EngineConfig) => call<Destination>("engine_destination", { value }),
+  characterDestination: (characterId: string) => call<Destination>("character_destination", { characterId }),
   engineModels: (value: EngineConfig) => call<string[]>("engine_models", { value }),
 
   listCharacters: () => call<Character[]>("list_characters"),
   getCharacter: (id: string) => call<Character>("get_character", { id }),
   newCharacter: () => call<Character>("new_character"),
   saveCharacterDefaults: (value: Character | null) => call<void>("save_character_defaults", { value }),
+  listArchetypes: () => call<Archetype[]>("list_archetypes"),
   generateCharacter: (description: string, engineId: string | null) =>
     call<Character>("generate_character", { description, engineId }),
   refineCharacter: (character: Character, instruction: string) =>
@@ -75,7 +84,8 @@ export const api = {
     call<Chat>("create_chat", { characterId, title, scenario, greeting }),
   updateChat: (id: string, title: string, scenario: Scenario) =>
     call<void>("update_chat", { id, title, scenario }),
-  deleteChat: (id: string) => call<void>("delete_chat", { id }),
+  deleteChat: (id: string, ratings: boolean) => call<void>("delete_chat", { id, ratings }),
+  ratedInChat: (id: string) => call<RatedInChat>("rated_in_chat", { id }),
 
   listMessages: (chatId: string) => call<Message[]>("list_messages", { chatId }),
   editMessage: (id: string, text: string) => call<Message>("edit_message", { id, text }),
@@ -106,6 +116,9 @@ export const api = {
   exportTrainingData: (characterId: string) => call<string>("export_training_data", { characterId }),
 
   listMemories: (characterId: string) => call<Memory[]>("list_memories", { characterId }),
+  listPastMemories: (characterId: string) => call<Memory[]>("list_past_memories", { characterId }),
+  restoreMemory: (id: string) => call<void>("restore_memory", { id }),
+  contextReport: (chatId: string) => call<ChatContext | null>("context_report", { chatId }),
   addMemory: (characterId: string, text: string, category: string, pinned: boolean) =>
     call<Memory>("add_memory", { characterId, text, category, pinned }),
   updateMemory: (id: string, text: string, category: string, pinned: boolean) =>

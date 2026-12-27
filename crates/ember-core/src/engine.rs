@@ -314,6 +314,93 @@ pub async fn list_models(cfg: &EngineConfig) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// The context size a local engine really gave the loaded model, when it says. LM Studio and
+/// Ollama often load a model with 4,096 tokens whatever it supports, and quietly cut longer
+/// prompts, so a larger setting in Ember would lose the start of the conversation unseen.
+/// `None` when the engine doesn't tell or has nothing loaded yet.
+pub async fn loaded_context(cfg: &EngineConfig, settings: &ModelSettings) -> Option<u32> {
+    let path = match cfg.kind {
+        EngineKind::LmStudio => "api/v1/models",
+        EngineKind::Ollama => "api/ps",
+        EngineKind::LlamaCpp => "props",
+        EngineKind::KoboldCpp => "api/extra/true_max_context_length",
+        _ => return None,
+    };
+    // With no model chosen, the size that counts is that of the model `with_model` will pick.
+    let wait = Duration::from_millis(1500);
+    let cfg = &tokio::time::timeout(wait, with_model(cfg, settings))
+        .await
+        .ok()?
+        .ok()?;
+    let base = cfg.base_url.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    let http = client_for(cfg, Some(wait)).ok()?;
+    let resp = auth(http.get(format!("{root}/{path}")), cfg).send().await;
+    let v: Value = resp.ok()?.error_for_status().ok()?.json().await.ok()?;
+    read_context(cfg.kind, &v, &cfg.model_or_default(settings))
+}
+
+fn read_context(kind: EngineKind, v: &Value, model: &str) -> Option<u32> {
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    // (names, context) of every loaded model.
+    let loaded: Vec<(Vec<String>, Option<u64>)> = match kind {
+        EngineKind::LlamaCpp => {
+            let n = v
+                .pointer("/default_generation_settings/n_ctx")
+                .or_else(|| v.get("n_ctx"));
+            vec![(vec![model.into()], n.and_then(Value::as_u64))]
+        }
+        EngineKind::KoboldCpp => vec![(vec![model.into()], v.get("value").and_then(Value::as_u64))],
+        EngineKind::Ollama => v
+            .get("models")?
+            .as_array()?
+            .iter()
+            .map(|m| {
+                let name = text(m, "name");
+                let short = name.strip_suffix(":latest").unwrap_or(&name).to_string();
+                (
+                    vec![name, short, text(m, "model")],
+                    m.get("context_length").and_then(Value::as_u64),
+                )
+            })
+            .collect(),
+        EngineKind::LmStudio => v
+            .get("models")?
+            .as_array()?
+            .iter()
+            .filter(|m| text(m, "type") != "embedding")
+            .flat_map(|m| {
+                let key = text(m, "key");
+                m.get("loaded_instances")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(move |i| {
+                        (
+                            vec![key.clone(), text(i, "id")],
+                            i.pointer("/config/context_length").and_then(Value::as_u64),
+                        )
+                    })
+            })
+            .collect(),
+        _ => return None,
+    };
+    let size = |n: &Option<u64>| n.filter(|n| *n >= 256).and_then(|n| u32::try_from(n).ok());
+    if model.is_empty() {
+        // No model named: the engine answers with whichever is loaded, so only a single one is sure.
+        return match loaded.as_slice() {
+            [(_, n)] => size(n),
+            _ => None,
+        };
+    }
+    // The same model loaded twice may answer from either copy; the smaller one is safe.
+    loaded
+        .iter()
+        .filter(|(names, _)| names.iter().any(|n| n == model))
+        .filter_map(|(_, n)| size(n))
+        .min()
+}
+
 fn body(cfg: &EngineConfig, msgs: &[ChatMessage], s: &ModelSettings, stream: bool) -> Value {
     if cfg.kind.speaks_messages_api() {
         return messages_body(cfg, msgs, s, stream);
@@ -919,6 +1006,46 @@ mod tests {
         let roles: Vec<&str> = out.iter().map(|v| v["role"].as_str().unwrap()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "user"]);
         assert!(out[3]["content"].as_str().unwrap().ends_with("how are you"));
+    }
+
+    #[test]
+    fn reads_the_context_each_engine_loaded() {
+        let lm = json!({"models": [
+            {"type": "llm", "key": "a/gemma", "max_context_length": 262144,
+             "loaded_instances": [{"id": "gemma", "config": {"context_length": 4096}}]},
+            {"type": "llm", "key": "b/qwen", "max_context_length": 131072, "loaded_instances": []},
+            {"type": "embedding", "key": "nomic", "loaded_instances": [{"id": "nomic", "config": {"context_length": 2048}}]}
+        ]});
+        assert_eq!(
+            read_context(EngineKind::LmStudio, &lm, "a/gemma"),
+            Some(4096)
+        );
+        assert_eq!(read_context(EngineKind::LmStudio, &lm, "gemma"), Some(4096));
+        assert_eq!(read_context(EngineKind::LmStudio, &lm, ""), Some(4096));
+        assert_eq!(read_context(EngineKind::LmStudio, &lm, "b/qwen"), None);
+        let ollama = json!({"models": [
+            {"name": "llama3.2:latest", "model": "llama3.2:latest", "context_length": 4096},
+            {"name": "qwen3:8b", "model": "qwen3:8b", "context_length": 32768}
+        ]});
+        assert_eq!(
+            read_context(EngineKind::Ollama, &ollama, "llama3.2"),
+            Some(4096)
+        );
+        assert_eq!(
+            read_context(EngineKind::Ollama, &ollama, "qwen3:8b"),
+            Some(32768)
+        );
+        assert_eq!(read_context(EngineKind::Ollama, &ollama, ""), None);
+        let props = json!({"default_generation_settings": {"n_ctx": 8192}});
+        assert_eq!(
+            read_context(EngineKind::LlamaCpp, &props, "any"),
+            Some(8192)
+        );
+        assert_eq!(
+            read_context(EngineKind::KoboldCpp, &json!({"value": 6144}), "x"),
+            Some(6144)
+        );
+        assert_eq!(read_context(EngineKind::KoboldCpp, &json!({}), "x"), None);
     }
 
     #[test]

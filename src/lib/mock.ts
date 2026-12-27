@@ -3,8 +3,11 @@
 
 import type {
   AppSettings,
+  Archetype,
   Character,
   Chat,
+  ChatContext,
+  Destination,
   EngineConfig,
   Feedback,
   Memory,
@@ -12,7 +15,9 @@ import type {
   Role,
   StreamEvent,
 } from "./types";
+import { CLOUD_KINDS } from "./types";
 import { blankCharacter } from "./defaults";
+import archetypes from "../../crates/ember-core/src/archetypes.json";
 
 let n = 0;
 const id = () => `demo-${++n}`;
@@ -63,15 +68,18 @@ demo.learned.styleNotes = "Mia should tease gently, then turn sincere.\nMia shou
 
 const characters: Character[] = [demo];
 const feedback: Feedback[] = [];
+/** Which chat each rated message was in, still known after the message is deleted. */
+const ratedIn: Record<string, string> = {};
 let vault = { enabled: false, unlocked: true, pass: "" };
 let defaults: Character | null = null;
 const summaries: Record<string, string> = {};
 const chats: Chat[] = [];
 const messages: Message[] = [];
 const memories: Memory[] = [
-  { id: id(), characterId: demo.id, text: "Leo's dog is called Pixel", category: "about you", pinned: true, createdAt: now() },
-  { id: id(), characterId: demo.id, text: "They first met at the bakery counter", category: "relationship", pinned: false, createdAt: now() },
-  { id: id(), characterId: demo.id, text: "Promised to take her to the jazz bar on Friday", category: "promises", pinned: false, createdAt: now() },
+  { id: id(), characterId: demo.id, text: "Leo's dog is called Pixel", category: "about you", pinned: true, createdAt: now(), sourceMessageId: null, retiredAt: null },
+  { id: id(), characterId: demo.id, text: "They first met at the bakery counter", category: "relationship", pinned: false, createdAt: now(), sourceMessageId: null, retiredAt: null },
+  { id: id(), characterId: demo.id, text: "Promised to take her to the jazz bar on Friday", category: "promises", pinned: false, createdAt: now(), sourceMessageId: null, retiredAt: null },
+  { id: id(), characterId: demo.id, text: "Leo works at a bank", category: "about you", pinned: false, createdAt: now(), sourceMessageId: null, retiredAt: now() },
 ];
 const listeners: Record<string, ((p: string) => void)[]> = {};
 
@@ -94,7 +102,26 @@ async function stream(cb: (e: StreamEvent) => void, text: string) {
   }
 }
 
+/** Fills a partial archetype sheet from a blank one, as the Rust side does. */
+function fullSheet(partial: Record<string, any>): Character {
+  const c = blankCharacter() as Record<string, any>;
+  for (const [k, v] of Object.entries(partial)) c[k] = v && typeof v === "object" && !Array.isArray(v) ? { ...c[k], ...v } : v;
+  if (defaults) {
+    c.model = defaults.model;
+    c.consistency = defaults.consistency;
+    c.speech.language = defaults.speech.language;
+    c.content = { ...c.content, explicitness: defaults.content.explicitness, avoidTopics: defaults.content.avoidTopics };
+  }
+  return structuredClone(c) as Character;
+}
+
 type Args = Record<string, any>;
+
+/** Rough stand-in for ember-core's place.rs, enough for the demo's own engines. */
+const mockDestination = (e: EngineConfig): Destination => {
+  const local = !CLOUD_KINDS.includes(e.kind) && /\/\/(127\.|localhost)/.test(e.baseUrl);
+  return { place: local ? "thisComputer" : "internet", name: e.name, host: e.baseUrl.replace(/^\w+:\/\//, "").replace(/[:/].*$/, "") };
+};
 
 export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
   const r = (v: unknown) => v as T;
@@ -113,7 +140,20 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
       { id: "bedrock", name: "Amazon Bedrock (Claude)", kind: "bedrock", baseUrl: "", apiKey: "", defaultModel: "anthropic.claude-opus-5-5", region: "us-east-1" },
       { id: "openrouter", name: "OpenRouter", kind: "openAiCloud", baseUrl: "https://openrouter.ai/api/v1", apiKey: "", defaultModel: "", region: "" },
     ]);
+    case "export_everything": return r(JSON.stringify({ app: "Ember", format: 1, data: { characters, chats, messages, memories, feedback } }, null, 2));
+    case "erase_everything":
+      for (const list of [characters, chats, messages, memories, feedback]) list.length = 0;
+      vault = { enabled: false, unlocked: true, pass: "" };
+      settings = { ...settings, adultConfirmed: false };
+      return r(undefined);
+    case "engine_destination": return r(mockDestination(a.value));
+    case "character_destination": {
+      const c = characters.find((x) => x.id === a.characterId);
+      return r(mockDestination(engines.find((e) => e.id === (c?.model.engineId || settings.defaultEngineId)) ?? engines[0]));
+    }
+    case "rated_in_chat": return r({ here: feedback.filter((f) => ratedIn[f.messageId] === a.id).length, unplaced: 0 });
     case "save_character_defaults": defaults = a.value; return r(undefined);
+    case "list_archetypes": return r(archetypes.map((x) => ({ ...x, character: fullSheet(x.character) }) as Archetype));
     case "generate_character": {
       await new Promise((res) => setTimeout(res, 800));
       const c = { ...blankCharacter(), ...(defaults ?? {}), id: "", name: "Isla Moreno", age: 29, occupation: "Pastry chef", location: "Valparaíso", tagline: "Sarcastic outside, soft inside.", greetings: ["Oh, it's you. I may have saved you a croissant. Maybe."] };
@@ -132,6 +172,7 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
       const chat = chats.find((c) => c.id === m.chatId)!;
       const i = feedback.findIndex((f) => f.messageId === a.messageId);
       if (i >= 0) feedback.splice(i, 1);
+      ratedIn[m.id] = m.chatId;
       if (a.rating !== 0) feedback.unshift({ id: id(), characterId: chat.characterId, messageId: m.id, rating: a.rating, note: a.note, reply: m.variants[m.active], createdAt: now() });
       const c = characters.find((x) => x.id === chat.characterId)!;
       if (a.rating > 0) c.learned.likedExamples.unshift(`{{char}}: ${m.variants[m.active]}`);
@@ -184,7 +225,11 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
       return r(chat);
     }
     case "update_chat": { const c = chats.find((x) => x.id === a.id); if (c) { c.title = a.title; c.scenario = a.scenario; } return r(undefined); }
-    case "delete_chat": chats.splice(chats.findIndex((c) => c.id === a.id), 1); return r(undefined);
+    case "delete_chat":
+      if (a.ratings) {
+        for (const f of feedback.filter((x) => ratedIn[x.messageId] === a.id)) feedback.splice(feedback.indexOf(f), 1);
+      }
+      chats.splice(chats.findIndex((c) => c.id === a.id), 1); return r(undefined);
     case "list_messages": return r(messages.filter((m) => m.chatId === a.chatId).map((m) => structuredClone(m)));
     case "edit_message": { const m = messages.find((x) => x.id === a.id)!; m.variants[m.active] = a.text; return r(structuredClone(m)); }
     case "delete_message": messages.splice(messages.findIndex((m) => m.id === a.id), 1); return r(undefined);
@@ -236,8 +281,22 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
     }
     case "stop_generation": return r(undefined);
     case "suggest_replies": return r(["I came for you, obviously.", "Croissants. Definitely the croissants.", "Want to close early and go to the beach?"]);
-    case "list_memories": return r(memories.filter((m) => m.characterId === a.characterId));
-    case "add_memory": { const m = { id: id(), characterId: a.characterId, text: a.text, category: a.category, pinned: a.pinned, createdAt: now() }; memories.unshift(m); return r(m); }
+    case "list_memories": return r(memories.filter((m) => m.characterId === a.characterId && !m.retiredAt));
+    case "list_past_memories": return r(memories.filter((m) => m.characterId === a.characterId && m.retiredAt));
+    case "restore_memory": { const m = memories.find((x) => x.id === a.id); if (m) m.retiredAt = null; return r(undefined); }
+    case "context_report": {
+      const inChat = messages.filter((m) => m.chatId === a.chatId);
+      if (!inChat.some((m) => m.role === "user")) return r(null);
+      const report: ChatContext = {
+        window: 4096, reply: 400, sheet: 720, pinned: 14, summary: 260, background: 390, recent: 1650,
+        recentMessages: inChat.length, olderMessages: 212, sheetTrimmed: false,
+        memoryIds: memories.filter((m) => !m.retiredAt).slice(0, 2).map((m) => m.id),
+        moments: [{ messageId: "demo", date: "14 Nov 2026", text: "Leo: My sister Ana is visiting in January.\n  Mia: Then I'm making her the lemon tart." }],
+        setWindow: 8192, loadedWindow: 4096, engineName: "LM Studio",
+      };
+      return r(report);
+    }
+    case "add_memory": { const m = { id: id(), characterId: a.characterId, text: a.text, category: a.category, pinned: a.pinned, createdAt: now(), sourceMessageId: null, retiredAt: null }; memories.unshift(m); return r(m); }
     case "update_memory": { const m = memories.find((x) => x.id === a.id); if (m) { m.text = a.text; m.category = a.category; m.pinned = a.pinned; } return r(undefined); }
     case "delete_memory": memories.splice(memories.findIndex((m) => m.id === a.id), 1); return r(undefined);
   }

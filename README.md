@@ -1,14 +1,15 @@
 # Ember
 
-Ember is a desktop app for creating fully customizable companion characters and talking, dating or roleplaying with them on models that run on your own computer. No subscription, no cloud: characters, chats and memories stay on your machine.
+Ember is a desktop app for creating fully customizable companion characters and talking, dating or roleplaying with them on models that run on your own computer. No subscription, no account: characters, chats and memories are kept on your machine, and messages leave it only if you connect an engine that runs elsewhere.
 
 Ember is for adults, and every character in it is an adult (18 or over). The app enforces that: a character can't be saved with an age under 18, and a character card that describes someone under 18 is refused on import.
 
 ## What's in it
 
 - **Create with AI.** Describe a companion in a few sentences and the model writes the whole sheet: sliders, backstory, voice, greetings, example dialogue and lore. Then refine any part in plain words ("make her more playful and a little jealous") from the bar at the top of the studio, with undo.
+- **Ready-made characters.** Twelve archetypes, from the sweetheart to the loyal knight. Change the name, pronouns, relationship and a few sliders and start chatting, or open the full sheet in the studio.
 - **Character studio.** Identity, species and world, appearance, 16 personality sliders plus your own custom sliders, traits, likes and dislikes, voice and texting style, backstory and secrets (revealed as trust grows), relationship stage and history, a content dial (clean, suggestive, explicit), greetings, example dialogue, lore and per-character model settings. A live "Try it" chat beside the form shows the effect of every change. "Use as defaults" makes any character the starting point for new ones.
-- **Consistency and memory.** After each exchange a short background call updates affection, trust and mood (at most ±5 per message) and saves lasting facts as categorized memories. Each reply gets every pinned memory plus the ones most related to what you're talking about. Old messages that no longer fit the context are folded into a running "story so far" summary, readable and editable in the chat. Lore entries are pulled in by keyword. A reminder of who the character is (plus your own note) is repeated right before every reply, which keeps small models in character.
+- **Consistency and memory.** After each exchange a short background call updates affection, trust and mood (at most ±4 per message) and saves lasting facts as categorized memories. Each reply gets the pinned memories plus the ones related to what you're talking about, and quotes from earlier in the chat that the model can no longer see. Old messages that don't fit are folded into a running "story so far" summary, readable and editable in the chat. A fact that changes is kept under "No longer true" and can be restored; rewinding a chat also undoes what was learned from it. "What … had in mind" beside the chat shows what went into the latest reply and where the context went. Ember asks LM Studio, Ollama, llama.cpp and KoboldCpp how much context the model was really loaded with and never plans for more. Lore entries are pulled in by keyword. A reminder of who the character is (plus your own note) is repeated right before every reply, which keeps small models in character.
 - **Training.** Rate replies 👍 or 👎 with a note. "Learn from ratings" turns that into style rules the character follows, and liked replies become voice examples. "Export training data" writes liked conversations as a JSONL chat dataset for LoRA fine-tuning with mlx-lm, Unsloth or Axolotl.
 - **Vault.** Optional passphrase. Characters, chats, memories, summaries, ratings, your profile and engine API keys are encrypted on disk (Argon2id key derivation, XChaCha20-Poly1305); Ember asks for the passphrase on every start and can be locked from the sidebar. There is no recovery if it's forgotten.
 - **Character cards.** Import Character Card V1/V2/V3 as PNG or JSON (SillyTavern, chub and similar); export as Card V2 JSON with Ember's full sheet embedded (without your private training data). Cards that don't state an age open in the studio and can't be saved until an adult age is set.
@@ -42,7 +43,7 @@ On Windows, `pnpm build:test-windows` builds an installer for "Ember Test", whic
 
 ## Layout
 
-- `crates/ember-core`: character sheet and validation, Character Card import/export, prompt assembly, OpenAI-compatible engine client (streaming), SQLite storage. No Tauri dependency; `cargo test -p ember-core` covers it, including a fake engine over real HTTP.
+- `crates/ember-core`: character sheet and validation, Character Card import/export, prompt assembly, context budget (`context.rs`), recall (`recall.rs`), OpenAI-compatible engine client (streaming), SQLite storage. No Tauri dependency; `cargo test -p ember-core` covers it, including a fake engine over real HTTP. `examples/memory_eval.rs` measures recall and prompt reuse on the LoCoMo benchmark.
 - `src-tauri`: the desktop shell and the commands the UI calls.
 - `src`: React 19 + TypeScript UI. `src/lib/mock.ts` is the browser demo backend.
 
