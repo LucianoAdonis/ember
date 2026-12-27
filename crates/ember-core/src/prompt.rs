@@ -726,9 +726,302 @@ pub fn system_prompt(input: &PromptInput) -> String {
     s
 }
 
-/// The goodbye rule again, right before every reply: small models forget it in a long prompt.
+/// The goodbye rule again, right before the reply to a goodbye: small models forget it in a long
+/// prompt. Only then, because next to an ordinary message they take it as a cue to say goodbye.
 pub const LET_GO: &str =
     "If they are leaving, wish them well and let them go; never ask them to stay.";
+
+/// A part of a message that is one of these, give or take [`SMALL_WORDS`] and a name, ends the
+/// chat. Lowercase, without accents or apostrophes, like everything below.
+const FAREWELLS: &[&str] = &[
+    // English
+    "bye",
+    "bye bye",
+    "goodbye",
+    "good bye",
+    "goodnight",
+    "good night",
+    "night night",
+    "gn",
+    "gtg",
+    "gtg ttyl",
+    "ttyl",
+    "cya",
+    "see ya",
+    "see you",
+    "see you later",
+    "see you soon",
+    "see you tomorrow",
+    "talk later",
+    "talk soon",
+    "talk tomorrow",
+    "talk to you later",
+    "talk to you soon",
+    "talk to you tomorrow",
+    "catch you later",
+    "take care",
+    "sleep well",
+    // Spanish
+    "adios",
+    "chao",
+    "chau",
+    "buenas noches",
+    "hasta luego",
+    "hasta manana",
+    "hasta pronto",
+    "nos vemos",
+    "nos vemos luego",
+    "nos vemos manana",
+    "nos vemos pronto",
+    "hablamos luego",
+    "hablamos despues",
+    "hablamos manana",
+    "hablamos pronto",
+    "que descanses",
+    "cuidate",
+    "me despido",
+];
+
+/// Also a greeting, unless it comes last: "Buenas noches, ¿cómo estás?"
+const ALSO_GREETINGS: &[&str] = &["buenas noches"];
+
+/// Can stand around a farewell without changing it.
+const SMALL_WORDS: &[&str] = &[
+    "ok",
+    "okay",
+    "alright",
+    "well",
+    "anyway",
+    "oh",
+    "so",
+    "and",
+    "but",
+    "then",
+    "now",
+    "for",
+    "today",
+    "tonight",
+    "sorry",
+    "my",
+    "love",
+    "babe",
+    "honey",
+    "sweetie",
+    "sweetheart",
+    "dear",
+    "everyone",
+    "all",
+    "bueno",
+    "ya",
+    "pues",
+    "entonces",
+    "y",
+    "por",
+    "hoy",
+    "ahora",
+    "mi",
+    "amor",
+    "carino",
+];
+
+/// "goodbye party" is not a goodbye to someone called Party.
+const NOT_A_NAME: &[&str] = &[
+    "party",
+    "kiss",
+    "kisses",
+    "hug",
+    "letter",
+    "song",
+    "speech",
+    "is",
+    "was",
+    "yesterday",
+];
+
+/// How someone says that they are the one leaving: a start, what they do, and nothing more.
+/// "I have to go to bed" ends the chat; "I have to go to the dentist tomorrow" does not.
+const LEAVING_STARTS: &[&str] = &[
+    "i have to",
+    "i need to",
+    "i gotta",
+    "gotta",
+    "i got to",
+    "got to",
+    "ive got to",
+    "i must",
+    "i should",
+    "i should probably",
+    "i better",
+    "id better",
+    "im going to",
+    "im gonna",
+    "im about to",
+];
+const LEAVING_ACTS: &[&str] = &[
+    "go",
+    "run",
+    "head out",
+    "log off",
+    "sign off",
+    "go offline",
+    "go to sleep",
+    "go to bed",
+    "go to work",
+    "go to class",
+    "go home",
+    "get going",
+    "get back to work",
+    "sleep",
+];
+const LEAVING: &[&str] = &[
+    "im off",
+    "im off to bed",
+    "off to bed",
+    "im heading out",
+    "heading out",
+    "im heading to bed",
+    "heading to bed",
+    "im going to bed",
+    "going to bed",
+    "im logging off",
+    "logging off",
+    "im signing off",
+    "signing off",
+    "me tengo que ir",
+    "tengo que irme",
+    "debo irme",
+    "me voy a dormir",
+    "me voy a acostar",
+    "me voy a la cama",
+    "me voy a desconectar",
+    "me desconecto",
+    "tengo que dormir",
+    "me tengo que ir a dormir",
+    "me tengo que ir a trabajar",
+    "tengo que volver al trabajo",
+];
+const LEAVING_ENDS: &[&str] = &[
+    " now",
+    " for now",
+    " for today",
+    " for tonight",
+    " for the night",
+    " ya",
+    " ahora",
+    " por hoy",
+];
+
+/// Whether this message ends the chat, so that the reply should let the person go.
+///
+/// It looks for a part of the message that is a goodbye in itself, not for the words anywhere,
+/// and rather misses one than takes an ordinary message for a goodbye: a missed one still has
+/// the rule in the system prompt, while the reminder makes small models end the chat.
+pub fn says_goodbye(text: &str) -> bool {
+    let (parts, asks) = message_parts(text);
+    let last = parts.len().saturating_sub(1);
+    let greeted = parts.first().is_some_and(|p| p.starts_with("hola"));
+    parts.iter().enumerate().any(|(i, part)| {
+        let greeting = asks || greeted || i < last;
+        is_farewell(part, !greeting) || is_leaving(part)
+    })
+}
+
+/// The statements of a message, and whether it also asks something. What is quoted or acted
+/// out between asterisks is left out, since it may be about someone else.
+fn message_parts(text: &str) -> (Vec<String>, bool) {
+    let mut parts = vec![String::new()];
+    let mut asks = false;
+    let mut closing = None;
+    for c in text.to_lowercase().chars() {
+        if let Some(end) = closing {
+            if c == end {
+                closing = None;
+            }
+            continue;
+        }
+        let part = parts.last_mut().expect("never empty");
+        match c {
+            '"' | '*' => closing = Some(c),
+            '“' => closing = Some('”'),
+            '«' => closing = Some('»'),
+            '\'' | '’' => {}
+            'á' => part.push('a'),
+            'é' => part.push('e'),
+            'í' => part.push('i'),
+            'ó' => part.push('o'),
+            'ú' => part.push('u'),
+            'ñ' => part.push('n'),
+            '?' => {
+                asks = true;
+                part.clear();
+            }
+            '.' | ',' | '!' | ';' | ':' | '\n' | '(' | ')' | '…' | '—' => {
+                parts.push(String::new())
+            }
+            c if c.is_alphanumeric() => part.push(c),
+            _ => part.push(' '),
+        }
+    }
+    let parts = parts
+        .iter()
+        .map(|p| format!(" {} ", p.split_whitespace().collect::<Vec<_>>().join(" ")))
+        .flat_map(|p| {
+            p.replace(" and i", "\n i")
+                .replace(" but ", "\n ")
+                .replace(" because ", "\n ")
+                .replace(" y ", "\n ")
+                .lines()
+                .map(|l| l.trim().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    (parts, asks)
+}
+
+fn is_farewell(part: &str, greetings_count: bool) -> bool {
+    let mut words: Vec<&str> = part.split(' ').collect();
+    while words.first().is_some_and(|w| SMALL_WORDS.contains(w)) {
+        words.remove(0);
+    }
+    while words.last().is_some_and(|w| SMALL_WORDS.contains(w)) {
+        words.pop();
+    }
+    let known = |words: &[&str]| {
+        let said = words.join(" ");
+        FAREWELLS.contains(&said.as_str())
+            && (greetings_count || !ALSO_GREETINGS.contains(&said.as_str()))
+    };
+    known(&words)
+        || words
+            .split_last()
+            .is_some_and(|(name, rest)| !NOT_A_NAME.contains(name) && known(rest))
+}
+
+fn is_leaving(part: &str) -> bool {
+    let mut said = part;
+    for before in [
+        "ok ",
+        "well ",
+        "sorry ",
+        "anyway ",
+        "bueno ",
+        "ya ",
+        "i think ",
+        "creo que ",
+    ] {
+        said = said.strip_prefix(before).unwrap_or(said);
+    }
+    for end in LEAVING_ENDS {
+        said = said.strip_suffix(end).unwrap_or(said);
+    }
+    LEAVING.contains(&said)
+        || LEAVING_STARTS.iter().any(|start| {
+            said.strip_prefix(start)
+                .and_then(|rest| rest.strip_prefix(' '))
+                .is_some_and(|act| LEAVING_ACTS.contains(&act))
+        })
+}
 
 /// The short note repeated right before every reply to keep the character steady.
 pub fn reminder(c: &Character) -> Option<String> {
@@ -750,7 +1043,6 @@ pub fn reminder(c: &Character) -> Option<String> {
             c.age.max(18)
         ));
     }
-    parts.push(LET_GO.to_string());
     if !c.consistency.reminder.trim().is_empty() {
         parts.push(c.consistency.reminder.trim().to_string());
     }
@@ -759,6 +1051,21 @@ pub fn reminder(c: &Character) -> Option<String> {
     } else {
         Some(format!("[{}]", parts.join(" ")))
     }
+}
+
+/// The reminder for this reply, with the goodbye rule added when the newest message is a goodbye.
+pub fn reply_note(c: &Character, history: &[Message]) -> Option<String> {
+    let note = reminder(c);
+    let leaving = history
+        .last()
+        .is_some_and(|m| m.role == Role::User && says_goodbye(m.text()));
+    if !leaving {
+        return note;
+    }
+    Some(match note {
+        Some(r) => format!("{} {LET_GO}]", r.trim_end_matches(']')),
+        None => format!("[{LET_GO}]"),
+    })
 }
 
 /// Builds the full message list, dropping the oldest history to fit the budget.
@@ -797,7 +1104,7 @@ pub fn build_messages(input: &PromptInput) -> Built {
     }
     tail.reverse();
 
-    if let Some(r) = reminder(c) {
+    if let Some(r) = reply_note(c, input.history) {
         // Just before the latest message, so it is fresh when the model answers.
         let at = tail.len().saturating_sub(1);
         tail.insert(at, ChatMessage::new("system", r));

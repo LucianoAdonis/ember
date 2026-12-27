@@ -4,7 +4,6 @@ use rusqlite::types::ValueRef;
 use serde_json::{json, Map, Value};
 
 use super::Store;
-use crate::character::Character;
 use crate::error::{Error, Result};
 
 /// Columns that hold JSON; exported as values instead of as text inside text.
@@ -74,60 +73,30 @@ impl Store {
         tx.commit()?;
         self.key = None;
         self.vault_enabled = false;
-        self.conn
-            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-            .map_err(|e| {
-                Error::Invalid(format!(
-                    "Everything was deleted, but traces may remain in Ember's data file until you close Ember ({e})."
-                ))
-            })
-    }
-
-    /// How many replies in this chat were rated. Ratings outlive the chat on their own.
-    pub fn rated_in_chat(&self, chat_id: &str) -> Result<usize> {
-        let n: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM feedback WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?1)",
-            [chat_id],
-            |r| r.get(0),
-        )?;
-        Ok(n as usize)
-    }
-
-    /// Deletes a chat together with its rated replies and the voice examples made from them.
-    pub fn delete_chat_and_ratings(&self, chat_id: &str) -> Result<()> {
-        self.ensure_open()?;
-        let chat = self.get_chat(chat_id)?;
-        let messages = self.list_messages(chat_id)?;
-        let mut character: Character = self.get_character(&chat.character_id)?;
-        let endings: Vec<String> = self
-            .list_feedback(&chat.character_id)?
-            .into_iter()
-            .filter(|f| messages.iter().any(|m| m.id == f.message_id))
-            .map(|f| format!("{{{{char}}}}: {}", f.reply))
-            .collect();
-        character
-            .learned
-            .liked_examples
-            .retain(|e| !endings.iter().any(|end| e.ends_with(end)));
-        let tx = self.conn.unchecked_transaction()?;
-        if !endings.is_empty() {
-            self.save_character(character)?;
-        }
-        tx.execute(
-            "DELETE FROM feedback WHERE message_id IN (SELECT id FROM messages WHERE chat_id = ?1)",
-            [chat_id],
-        )?;
-        tx.execute("DELETE FROM chats WHERE id = ?1", [chat_id])?;
-        tx.commit()?;
-        Ok(())
+        // Two steps, because a busy log is reported as a result, not as an error.
+        let why = match self
+            .conn
+            .execute_batch("VACUUM;")
+            .map_err(Error::from)
+            .and_then(|()| self.clear_log())
+        {
+            Ok(true) => return Ok(()),
+            Ok(false) => "another program is using the file".to_string(),
+            Err(e) => e.to_string(),
+        };
+        Err(Error::Invalid(format!(
+            "Everything was deleted, but traces may remain in Ember's data file until you close Ember ({why})."
+        )))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::character::Character;
     use crate::chat::{Role, Scenario};
     use crate::engine::presets;
+    use rusqlite::Connection;
 
     /// A store on disk with one private word in every place Ember writes text.
     fn filled(vault: bool) -> (Store, std::path::PathBuf, String) {
@@ -218,7 +187,7 @@ mod tests {
     #[test]
     fn deleting_a_chat_can_take_its_ratings() {
         let (s, _, chat) = filled(true);
-        assert_eq!(s.rated_in_chat(&chat).unwrap(), 1);
+        assert_eq!(s.rated_in_chat(&chat).unwrap().here, 1);
         let c = s.list_characters().unwrap().remove(0);
         s.delete_chat_and_ratings(&chat).unwrap();
         assert!(s.list_chats(&c.id).unwrap().is_empty());
@@ -230,5 +199,113 @@ mod tests {
             1,
             "memories are the character's"
         );
+    }
+
+    /// Deletes a rated reply in the given way, then its chat with "Also delete", and checks
+    /// that the reply is nowhere: not in the ratings, the voice examples or the file.
+    fn rated_reply_is_gone_after(remove: impl Fn(&Store, &str)) {
+        for vault in [false, true] {
+            let (s, path, chat) = filled(vault);
+            let c = s.list_characters().unwrap().remove(0);
+            let rated = s.list_feedback(&c.id).unwrap().remove(0).message_id;
+            // Another chat's rating, which has to survive.
+            let other = s.create_chat(&c.id, "other", &Scenario::default()).unwrap();
+            let kept = s
+                .add_message(&other.id, Role::Character, "kept-reply")
+                .unwrap();
+            s.rate_message(&c.id, &kept.id, 1, "", "kept-reply")
+                .unwrap();
+
+            remove(&s, &rated);
+            assert_eq!(
+                s.rated_in_chat(&chat).unwrap().here,
+                1,
+                "the dialog still offers it"
+            );
+            s.delete_chat_and_ratings(&chat).unwrap();
+
+            let left = s.list_feedback(&c.id).unwrap();
+            assert_eq!(left.len(), 1, "vault {vault}");
+            assert_eq!(left[0].reply, "kept-reply");
+            let c = s.get_character(&c.id).unwrap();
+            assert_eq!(c.learned.liked_examples, vec!["{{char}}: other"]);
+            drop(s);
+            let raw = std::fs::read(&path).unwrap();
+            assert!(!raw.windows(9).any(|w| w == b"zqx-reply"));
+        }
+    }
+
+    #[test]
+    fn deleting_a_rated_reply_first_changes_nothing() {
+        rated_reply_is_gone_after(|s, id| s.delete_message(id).unwrap());
+    }
+
+    #[test]
+    fn rewinding_a_rated_reply_first_changes_nothing() {
+        rated_reply_is_gone_after(|s, id| s.rewind_to(id).unwrap());
+    }
+
+    #[test]
+    fn rewinding_past_a_rated_reply_first_changes_nothing() {
+        rated_reply_is_gone_after(|s, id| {
+            let chat = s.get_message(id).unwrap().chat_id;
+            let first = s.list_messages(&chat).unwrap().remove(0);
+            s.rewind_to(&first.id).unwrap();
+        });
+    }
+
+    #[test]
+    fn other_ways_to_delete_still_work() {
+        // Without "Also delete", the rating stays, as before.
+        let (s, _, chat) = filled(false);
+        let c = s.list_characters().unwrap().remove(0);
+        s.delete_chat(&chat).unwrap();
+        assert_eq!(s.list_feedback(&c.id).unwrap().len(), 1);
+
+        // Taking a rating back removes it at once.
+        let (s, _, chat) = filled(false);
+        let c = s.list_characters().unwrap().remove(0);
+        let rated = s.list_feedback(&c.id).unwrap().remove(0).message_id;
+        s.rate_message(&c.id, &rated, 0, "", "").unwrap();
+        assert_eq!(s.rated_in_chat(&chat).unwrap().here, 0);
+
+        // Deleting a branch takes the branch's ratings, not those of the chat it came from.
+        let (s, _, chat) = filled(false);
+        let c = s.list_characters().unwrap().remove(0);
+        let rated = s.list_feedback(&c.id).unwrap().remove(0).message_id;
+        let branch = s.branch_chat(&rated).unwrap();
+        assert_eq!(s.rated_in_chat(&branch.id).unwrap().here, 0);
+        s.delete_chat_and_ratings(&branch.id).unwrap();
+        assert_eq!(s.rated_in_chat(&chat).unwrap().here, 1);
+
+        // Deleting the character takes everything, a deleted reply's rating included.
+        s.delete_message(&rated).unwrap();
+        s.delete_character(&c.id).unwrap();
+        assert!(s.list_feedback(&c.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn ratings_from_an_older_version_learn_their_chat() {
+        let (s, path, chat) = filled(true);
+        let c = s.list_characters().unwrap().remove(0);
+        let gone = s.add_message(&chat, Role::Character, "zqx-orphan").unwrap();
+        s.rate_message(&c.id, &gone.id, 1, "", "zqx-orphan")
+            .unwrap();
+        s.delete_message(&gone.id).unwrap();
+        drop(s);
+        // What version 0.3.0 leaves behind: no chat on any rating.
+        let raw = Connection::open(&path).unwrap();
+        raw.execute_batch("ALTER TABLE feedback DROP COLUMN chat_id;")
+            .unwrap();
+        drop(raw);
+
+        for _ in 0..2 {
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(s.rated_in_chat(&chat).unwrap().here, 1);
+            s.unlock("hunter22").unwrap();
+            // The reply deleted before the upgrade can't be placed any more; it is kept, and
+            // goes with its character or with "Erase everything".
+            assert_eq!(s.list_feedback(&c.id).unwrap().len(), 2);
+        }
     }
 }

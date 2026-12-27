@@ -118,9 +118,9 @@ fn deleting_character_cascades() {
     assert!(s.list_feedback(&c.id).unwrap().is_empty());
     assert!(s.get_summary(&chat.id).unwrap().is_none());
     assert!(s.list_messages(&chat.id).unwrap().is_empty());
-    // ...but a copy saved with "Use as defaults" survives (finding).
+    // ...and a full copy that 0.3.0 saved with "Use as defaults" is reduced to the settings.
     let d: Option<Character> = s.get_setting("character_defaults").unwrap();
-    assert_eq!(d.unwrap().name, "Mia");
+    assert_eq!(d.unwrap().name, "");
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn finding_no_schema_version() {
 }
 
 #[test]
-fn finding_deleted_plaintext_lingers_in_wal_while_running() {
+fn deleted_plaintext_leaves_the_files_at_once() {
     let p = tmp();
     let s = Store::open(&p).unwrap();
     let c = mia(&s);
@@ -171,19 +171,13 @@ fn finding_deleted_plaintext_lingers_in_wal_while_running() {
     let m = s
         .add_message(&chat.id, Role::User, "DELETE-ME-XYZ")
         .unwrap();
+    let wal = || std::fs::read(p.with_extension("db-wal")).unwrap_or_default();
+    assert!(
+        has(&wal(), "DELETE-ME-XYZ"),
+        "the test looks in the right place"
+    );
     s.delete_message(&m.id).unwrap();
-    let wal = std::fs::read(p.with_extension("db-wal")).unwrap_or_default();
-    let db = std::fs::read(&p).unwrap();
-    assert!(
-        has(&wal, "DELETE-ME-XYZ") || has(&db, "DELETE-ME-XYZ"),
-        "expected leftover"
-    );
-    drop(s);
-    let wal = std::fs::read(p.with_extension("db-wal")).unwrap_or_default();
-    assert!(
-        !has(&std::fs::read(&p).unwrap(), "DELETE-ME-XYZ") && !has(&wal, "DELETE-ME-XYZ"),
-        "gone after clean close"
-    );
+    assert!(!has(&wal(), "DELETE-ME-XYZ") && !has(&std::fs::read(&p).unwrap(), "DELETE-ME-XYZ"));
 }
 
 #[test]

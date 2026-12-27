@@ -1,6 +1,6 @@
 # Ember
 
-Ember is a desktop app for creating fully customizable companion characters and talking, dating or roleplaying with them on models that run on your own computer. No subscription, no cloud: characters, chats and memories stay on your machine.
+Ember is a desktop app for creating fully customizable companion characters and talking, dating or roleplaying with them on models that run on your own computer. No subscription, no account: characters, chats and memories are kept on your machine, and messages leave it only if you connect an engine that runs elsewhere.
 
 Ember is for adults, and every character in it is an adult (18 or over). The app enforces that: a character can't be saved with an age under 18, and a character card that describes someone under 18 is refused on import.
 

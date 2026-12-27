@@ -65,6 +65,8 @@ demo.learned.styleNotes = "Mia should tease gently, then turn sincere.\nMia shou
 
 const characters: Character[] = [demo];
 const feedback: Feedback[] = [];
+/** Which chat each rated message was in, still known after the message is deleted. */
+const ratedIn: Record<string, string> = {};
 let vault = { enabled: false, unlocked: true, pass: "" };
 let defaults: Character | null = null;
 const summaries: Record<string, string> = {};
@@ -132,7 +134,7 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
       const c = characters.find((x) => x.id === a.characterId);
       return r(mockDestination(engines.find((e) => e.id === (c?.model.engineId || settings.defaultEngineId)) ?? engines[0]));
     }
-    case "rated_in_chat": return r(feedback.filter((f) => messages.some((m) => m.id === f.messageId && m.chatId === a.id)).length);
+    case "rated_in_chat": return r({ here: feedback.filter((f) => ratedIn[f.messageId] === a.id).length, unplaced: 0 });
     case "save_character_defaults": defaults = a.value; return r(undefined);
     case "generate_character": {
       await new Promise((res) => setTimeout(res, 800));
@@ -152,6 +154,7 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
       const chat = chats.find((c) => c.id === m.chatId)!;
       const i = feedback.findIndex((f) => f.messageId === a.messageId);
       if (i >= 0) feedback.splice(i, 1);
+      ratedIn[m.id] = m.chatId;
       if (a.rating !== 0) feedback.unshift({ id: id(), characterId: chat.characterId, messageId: m.id, rating: a.rating, note: a.note, reply: m.variants[m.active], createdAt: now() });
       const c = characters.find((x) => x.id === chat.characterId)!;
       if (a.rating > 0) c.learned.likedExamples.unshift(`{{char}}: ${m.variants[m.active]}`);
@@ -206,7 +209,7 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
     case "update_chat": { const c = chats.find((x) => x.id === a.id); if (c) { c.title = a.title; c.scenario = a.scenario; } return r(undefined); }
     case "delete_chat":
       if (a.ratings) {
-        for (const f of feedback.filter((x) => messages.some((m) => m.id === x.messageId && m.chatId === a.id))) feedback.splice(feedback.indexOf(f), 1);
+        for (const f of feedback.filter((x) => ratedIn[x.messageId] === a.id)) feedback.splice(feedback.indexOf(f), 1);
       }
       chats.splice(chats.findIndex((c) => c.id === a.id), 1); return r(undefined);
     case "list_messages": return r(messages.filter((m) => m.chatId === a.chatId).map((m) => structuredClone(m)));

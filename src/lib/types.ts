@@ -198,6 +198,13 @@ export interface Memory {
 
 export const MEMORY_CATEGORIES = ["about you", "relationship", "events", "preferences", "promises"];
 
+/** What deleting a chat should tell about rated replies. */
+export interface RatedInChat {
+  here: number;
+  /** Ratings of replies deleted before Ember recorded their chat. */
+  unplaced: number;
+}
+
 export interface Feedback {
   id: string;
   characterId: string;

@@ -7,7 +7,7 @@ import DeleteChat from "../components/DeleteChat";
 import DestinationLabel from "../components/DestinationLabel";
 import MemoryPanel from "../components/MemoryPanel";
 import { api, errorText, onCharacterUpdated } from "../lib/api";
-import type { AppSettings, Character, Chat, Destination, Message, Role, Scenario } from "../lib/types";
+import type { AppSettings, Character, Chat, Destination, Message, RatedInChat, Role, Scenario } from "../lib/types";
 
 type Mode = "user" | "direction" | "narrator";
 const MODE_LABEL: Record<Mode, string> = { user: "Say", direction: "Direct", narrator: "Narrate" };
@@ -58,7 +58,7 @@ export default function ChatPage({
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [picking, setPicking] = useState(false);
-  const [deleting, setDeleting] = useState<{ id: string; rated: number } | null>(null);
+  const [deleting, setDeleting] = useState<{ id: string; rated: RatedInChat | null } | null>(null);
   const [destination, setDestination] = useState<Destination | null>(null);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
@@ -314,7 +314,7 @@ export default function ChatPage({
   }
 
   async function askRemoveChat(id: string) {
-    setDeleting({ id, rated: await api.ratedInChat(id).catch(() => 0) });
+    setDeleting({ id, rated: await api.ratedInChat(id).catch(() => null) });
   }
 
   async function removeChat(id: string, ratings: boolean) {

@@ -14,6 +14,7 @@ import type {
   StreamEvent,
   UserProfile,
   VaultStatus,
+  RatedInChat,
 } from "./types";
 import { mockInvoke, mockListen } from "./mock";
 
@@ -81,7 +82,7 @@ export const api = {
   updateChat: (id: string, title: string, scenario: Scenario) =>
     call<void>("update_chat", { id, title, scenario }),
   deleteChat: (id: string, ratings: boolean) => call<void>("delete_chat", { id, ratings }),
-  ratedInChat: (id: string) => call<number>("rated_in_chat", { id }),
+  ratedInChat: (id: string) => call<RatedInChat>("rated_in_chat", { id }),
 
   listMessages: (chatId: string) => call<Message[]>("list_messages", { chatId }),
   editMessage: (id: string, text: string) => call<Message>("edit_message", { id, text }),

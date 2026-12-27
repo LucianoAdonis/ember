@@ -8,7 +8,7 @@ use ember_core::engine::{self, EngineConfig};
 use ember_core::place::{self, Destination};
 use ember_core::prompt::{self, ChatMessage, PromptInput, Reflection};
 use ember_core::sheet;
-use ember_core::store::VaultStatus;
+use ember_core::store::{RatedInChat, VaultStatus};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -276,8 +276,6 @@ pub fn get_character(state: State<AppState>, id: String) -> CmdResult<Character>
 /// A blank character built from the user's saved defaults, if any.
 #[tauri::command]
 pub fn new_character(state: State<AppState>) -> Character {
-    // "Use as defaults" carries sliders, voice, content, consistency and model settings,
-    // never who the character is (name, job, looks, story, likes).
     let defaults: Option<Character> = state
         .store
         .lock()
@@ -285,31 +283,18 @@ pub fn new_character(state: State<AppState>) -> Character {
         .get_setting("character_defaults")
         .ok()
         .flatten();
-    let mut c = Character::default();
-    if let Some(d) = defaults {
-        let mut p = d.personality;
-        p.traits = Vec::new();
-        p.likes = Vec::new();
-        p.dislikes = Vec::new();
-        c.personality = p;
-        c.speech = d.speech;
-        c.content = d.content;
-        c.consistency = d.consistency;
-        c.model = d.model;
-    }
-    c
+    defaults.map(Character::into_defaults).unwrap_or_default()
 }
 
 /// Saves this character's settings as the starting point for new companions.
 #[tauri::command]
 pub fn save_character_defaults(state: State<AppState>, value: Option<Character>) -> CmdResult<()> {
-    let store = state.store.lock().unwrap();
-    match value {
-        Some(c) => store.set_setting("character_defaults", &c).map_err(err),
-        None => store
-            .set_setting("character_defaults", &Character::default())
-            .map_err(err),
-    }
+    state
+        .store
+        .lock()
+        .unwrap()
+        .set_defaults(value.unwrap_or_default())
+        .map_err(err)
 }
 
 /// Invents a full character from a description. Not saved; opens in the studio.
@@ -514,9 +499,9 @@ pub fn delete_chat(state: State<AppState>, id: String, ratings: bool) -> CmdResu
     }
 }
 
-/// How many rated replies would outlive this chat.
+/// How many rated replies would outlive this chat, for the question before deleting it.
 #[tauri::command]
-pub fn rated_in_chat(state: State<AppState>, id: String) -> CmdResult<usize> {
+pub fn rated_in_chat(state: State<AppState>, id: String) -> CmdResult<RatedInChat> {
     state.store.lock().unwrap().rated_in_chat(&id).map_err(err)
 }
 
@@ -1125,41 +1110,12 @@ pub fn rate_message(
     rating: i8,
     note: String,
 ) -> CmdResult<Character> {
-    let store = state.store.lock().unwrap();
-    let (chat_id, index) = store.message_position(&message_id).map_err(err)?;
-    let chat = store.get_chat(&chat_id).map_err(err)?;
-    let msgs = store.list_messages(&chat_id).map_err(err)?;
-    let reply = msgs[index].text().to_string();
-    // The version rated before (the user may have swiped since): its example goes too.
-    let previous = store
-        .list_feedback(&chat.character_id)
-        .map_err(err)?
-        .into_iter()
-        .find(|f| f.message_id == message_id)
-        .map(|f| f.reply);
-    store
-        .rate_message(&chat.character_id, &message_id, rating, &note, &reply)
-        .map_err(err)?;
-    let mut c = store.get_character(&chat.character_id).map_err(err)?;
-    // Pair the reply with the user line right before it, if that is what prompted it.
-    let user_line = index
-        .checked_sub(1)
-        .and_then(|i| msgs.get(i))
-        .filter(|m| m.role == Role::User)
-        .map(|m| m.text().to_string());
-    let example = match user_line {
-        Some(u) => format!("{{{{user}}}}: {u}\n{{{{char}}}}: {reply}"),
-        None => format!("{{{{char}}}}: {reply}"),
-    };
-    let ends_with = |e: &String, r: &str| e.ends_with(&format!("{{{{char}}}}: {r}"));
-    c.learned
-        .liked_examples
-        .retain(|e| !ends_with(e, &reply) && !previous.as_deref().is_some_and(|p| ends_with(e, p)));
-    if rating > 0 {
-        c.learned.liked_examples.insert(0, example);
-        c.learned.liked_examples.truncate(8);
-    }
-    store.save_character(c).map_err(err)
+    state
+        .store
+        .lock()
+        .unwrap()
+        .rate_reply(&message_id, rating, &note)
+        .map_err(err)
 }
 
 #[tauri::command]

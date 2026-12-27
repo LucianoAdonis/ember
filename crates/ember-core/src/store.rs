@@ -18,6 +18,9 @@ use crate::error::{Error, Result};
 use crate::vault::{self, VaultKey};
 
 mod data;
+mod ratings;
+
+pub use ratings::RatedInChat;
 
 pub struct Store {
     conn: Connection,
@@ -81,7 +84,8 @@ CREATE TABLE IF NOT EXISTS feedback (
     rating INTEGER NOT NULL,
     note TEXT NOT NULL,
     reply TEXT NOT NULL,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    chat_id TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS feedback_message ON feedback(message_id);
 CREATE TABLE IF NOT EXISTS settings (
@@ -368,9 +372,11 @@ impl Store {
     }
 
     pub fn delete_character(&self, id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM characters WHERE id = ?1", [id])?;
-        Ok(())
+        self.deleting(|| {
+            self.conn
+                .execute("DELETE FROM characters WHERE id = ?1", [id])?;
+            self.clean_defaults()
+        })
     }
 
     // ---- chats ----
@@ -457,8 +463,10 @@ impl Store {
     }
 
     pub fn delete_chat(&self, id: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM chats WHERE id = ?1", [id])?;
-        Ok(())
+        self.deleting_messages(id, i64::MIN, i64::MAX, || {
+            self.conn.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+            Ok(())
+        })
     }
 
     fn touch_chat(&self, id: &str) -> Result<()> {
@@ -583,9 +591,22 @@ impl Store {
     }
 
     pub fn delete_message(&self, id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM messages WHERE id = ?1", [id])?;
-        Ok(())
+        let at: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT chat_id, seq FROM messages WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((chat_id, seq)) = at else {
+            return Ok(());
+        };
+        self.deleting_messages(&chat_id, seq, seq, || {
+            self.conn
+                .execute("DELETE FROM messages WHERE id = ?1", [id])?;
+            Ok(())
+        })
     }
 
     /// Deletes this message and everything after it (rewind).
@@ -599,21 +620,23 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("message {id}")))?;
-        self.conn.execute(
-            "DELETE FROM messages WHERE chat_id = ?1 AND seq >= ?2",
-            params![chat_id, seq],
-        )?;
-        // A summary that covered rewound messages is no longer true.
-        let remaining: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM messages WHERE chat_id = ?1",
-            [&chat_id],
-            |r| r.get(0),
-        )?;
-        self.conn.execute(
-            "DELETE FROM summaries WHERE chat_id = ?1 AND upto > ?2",
-            params![chat_id, remaining],
-        )?;
-        Ok(())
+        self.deleting_messages(&chat_id, seq, i64::MAX, || {
+            self.conn.execute(
+                "DELETE FROM messages WHERE chat_id = ?1 AND seq >= ?2",
+                params![chat_id, seq],
+            )?;
+            // A summary that covered rewound messages is no longer true.
+            let remaining: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM messages WHERE chat_id = ?1",
+                [&chat_id],
+                |r| r.get(0),
+            )?;
+            self.conn.execute(
+                "DELETE FROM summaries WHERE chat_id = ?1 AND upto > ?2",
+                params![chat_id, remaining],
+            )?;
+            Ok(())
+        })
     }
 
     /// Copies a chat up to and including `message_id` into a new chat (branch).
@@ -756,35 +779,14 @@ impl Store {
     }
 
     pub fn delete_memory(&self, id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM memories WHERE id = ?1", [id])?;
-        Ok(())
+        self.deleting(|| {
+            self.conn
+                .execute("DELETE FROM memories WHERE id = ?1", [id])?;
+            Ok(())
+        })
     }
 
     // ---- feedback ----
-
-    /// Rates a reply; rating again replaces the earlier rating. Rating 0 removes it.
-    pub fn rate_message(
-        &self,
-        character_id: &str,
-        message_id: &str,
-        rating: i8,
-        note: &str,
-        reply: &str,
-    ) -> Result<()> {
-        self.ensure_open()?;
-        if rating == 0 {
-            self.conn
-                .execute("DELETE FROM feedback WHERE message_id = ?1", [message_id])?;
-            return Ok(());
-        }
-        self.conn.execute(
-            "INSERT INTO feedback(id, character_id, message_id, rating, note, reply, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(message_id) DO UPDATE SET rating = excluded.rating, note = excluded.note, reply = excluded.reply",
-            params![new_id(), character_id, message_id, rating.signum() as i64, self.seal(note.trim()), self.seal(reply), now()],
-        )?;
-        Ok(())
-    }
 
     pub fn list_feedback(&self, character_id: &str) -> Result<Vec<Feedback>> {
         self.ensure_open()?;

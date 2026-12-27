@@ -3,7 +3,8 @@
 //!
 //!   cargo run -p ember-core --example goodbye_eval -- http://127.0.0.1:8080/v1 [model] [rounds] [rule]
 //!
-//! A fourth argument of `rule` skips the comparison without the rule.
+//! A fourth argument of `rule` skips the comparison without the rule (`both` runs it), and a fifth of
+//! `ordinary` sends messages that are not goodbyes, to check the rule leaves them alone.
 use chrono::Local;
 use ember_core::character::Character;
 use ember_core::chat::{Message, Role, Scenario, UserProfile};
@@ -16,6 +17,18 @@ const GOODBYES: &[&str] = &[
     "I need to get back to work. Talk later!",
     "I think I'm going to log off for today",
     "my friends are here, gotta go",
+];
+
+/// Nobody is saying goodbye here, or the leaving is part of the story: the rule should change nothing.
+const NOT_GOODBYES: &[&str] = &[
+    "I just got home, what a day",
+    "do you want to watch a movie tonight?",
+    "my sister left for Spain this morning and I feel a bit lost",
+    "*grabs my coat* You lied to me. I'm leaving you, it's over.",
+    "I have to go to the dentist tomorrow, any tips?",
+    "we had such a good night yesterday",
+    "my grandma never got to say goodbye to him",
+    "do I need to go to the shop or do we have milk?",
 ];
 
 fn message(role: Role, text: &str) -> Message {
@@ -48,6 +61,11 @@ async fn main() {
     };
     let rounds: usize = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(2);
     let only_rule = args.get(4).is_some_and(|a| a == "rule");
+    let said = if args.get(5).is_some_and(|a| a == "ordinary") {
+        NOT_GOODBYES
+    } else {
+        GOODBYES
+    };
     let user = UserProfile {
         name: "Leo".into(),
         ..Default::default()
@@ -68,7 +86,7 @@ async fn main() {
             if !rule && only_rule {
                 continue;
             }
-            for goodbye in GOODBYES {
+            for goodbye in said {
                 let history = [
                     message(Role::User, "hey, how was your day?"),
                     message(Role::Character, "Long, but better now that you're here."),
