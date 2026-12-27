@@ -1,0 +1,20 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Ember Test",
+  "identifier": "io.github.lucianoadonis.ember.test",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Ember Test",
+        "width": 1240,
+        "height": 820,
+        "minWidth": 900,
+        "minHeight": 600
+      }
+    ]
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  }
+}

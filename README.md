@@ -36,6 +36,8 @@ Then start an engine and load a model:
 | KoboldCpp | start with a model | `http://127.0.0.1:5001/v1` |
 | MLX (Mac) | `pip install mlx-lm` then `mlx_lm.server --model <hf-repo> --port 8081` | `http://127.0.0.1:8081/v1` |
 
+On Windows, `pnpm build:test-windows` builds an installer for "Ember Test", which installs next to Ember with its own data.
+
 `pnpm dev` alone opens the UI in a browser with demo data and canned replies, which is handy for UI work.
 
 ## Layout
