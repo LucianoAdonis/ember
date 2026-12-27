@@ -40,9 +40,10 @@ final class RemoteEngine {
     }
 
     /// The models the server offers. Doubles as the connection test.
-    nonisolated static func models(baseURL: URL, key: RemoteKey?, transport: any RemoteTransport) async throws -> [String] {
+    nonisolated static func models(baseURL: URL, key: RemoteKey?, transport: any RemoteTransport,
+                                   since blocks: Int = AppSettings.computerBlocks) async throws -> [String] {
         let request = try request("models", baseURL: baseURL, key: key)
-        return try await RemoteGate.run {
+        return try await RemoteGate.run(since: blocks) {
             let (status, body) = try await transport.data(for: request)
             guard status == 200 else { throw RemoteProtocol.failure(status: status, body: body) }
             return try RemoteProtocol.modelIDs(from: body)
@@ -55,10 +56,11 @@ final class RemoteEngine {
     func generate(messages: [ChatTurn], params: SamplingParams) -> AsyncThrowingStream<GenerationEvent, Error> {
         let model = model
         let transport = transport
+        let blocks = AppSettings.computerBlocks
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: GenerationEvent.self)
         let task = Task.detached {
             do {
-                try await RemoteGate.run {
+                try await RemoteGate.run(since: blocks) {
                     try await Self.run(model: model, messages: messages, params: params, transport: transport) { continuation.yield($0) }
                 }
                 continuation.finish()

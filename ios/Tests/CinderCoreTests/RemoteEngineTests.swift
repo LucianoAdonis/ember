@@ -161,19 +161,39 @@ final class RemoteEngineTests: XCTestCase {
     }
 
     /// Off again before anything could look at the setting: the notification alone must end it.
-    func testAQuickOfflineToggleStillEndsAReply() async throws {
-        for _ in 0..<20 {
+    func testAQuickToggleStillEndsAReply() async throws {
+        for round in 0..<40 {
             let transport = ScriptedTransport()
             transport.sendText("Hello")
             let reply = try await collect(engine(transport).generate(messages: turns, params: .init())) { _ in
-                AppSettings.setOffline(true)
-                AppSettings.setOffline(false)
+                if round % 2 == 0 {
+                    AppSettings.setOffline(true)
+                    AppSettings.setOffline(false)
+                } else {
+                    AppSettings.setComputerEnabled(false)
+                    AppSettings.setComputerEnabled(true)
+                }
             }
             XCTAssertEqual(reply.text, "Hello")
             XCTAssertEqual(reply.stats?.stopReason, .cancelled)
             XCTAssertNil(reply.error)
             XCTAssertEqual(transport.closed, 1)
         }
+    }
+
+    /// Blocked and allowed again after the person asked, but before the request began.
+    func testABlockAlreadyLiftedStillCounts() async throws {
+        let asked = AppSettings.computerBlocks
+        AppSettings.setOffline(true)
+        AppSettings.setOffline(false)
+        let transport = ScriptedTransport(body: modelList("m"))
+        do {
+            _ = try await RemoteEngine.models(baseURL: first, key: nil, transport: transport, since: asked)
+            XCTFail("went out")
+        } catch { XCTAssertEqual(error as? RemoteError, .interrupted) }
+        XCTAssertTrue(transport.requests.isEmpty)
+        _ = try await RemoteEngine.models(baseURL: first, key: nil, transport: transport)
+        XCTAssertEqual(transport.requests.count, 1)
     }
 
     func testOfflineModeActsAtOnce() async throws {

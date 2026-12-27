@@ -25,7 +25,7 @@ struct Measurement: Identifiable {
 
 /// The model a conversation belongs to.
 enum ChatOwner: Equatable {
-    case device(URL)
+    case device(URL, FileIdentity)
     case computer(URL, model: String)
 }
 
@@ -65,6 +65,9 @@ final class ChatSession {
     private var switches = 0
     /// The computer model a switch is waiting to install.
     private var pendingRemote: RemoteModel?
+    /// Switches under way. Nothing is sent meanwhile: the model to come may not be the one in use.
+    private(set) var switchesWaiting = 0
+    var isSwitching: Bool { switchesWaiting > 0 }
     /// The person pressed Stop, as opposed to a disconnect, Offline mode or a failure.
     private var stoppedByPerson = false
     private var sampler: Timer?
@@ -81,6 +84,8 @@ final class ChatSession {
         loadingModel = model
         defer { loadingModel = nil }
         switches += 1
+        switchesWaiting += 1
+        defer { switchesWaiting -= 1 }
         pendingRemote = nil
         await endReply()
         dropModel() // free the previous model before loading the next one; its chat waits for the outcome
@@ -89,6 +94,7 @@ final class ChatSession {
         peakFootprint = before.footprintBytes
         let options = loadOptions
         let path = model.url.path
+        let owner = ChatOwner.device(model.url, FileIdentity(of: model.url))
         let result: Result<LlamaEngine, Error> = await Task.detached(priority: .userInitiated) {
             Result { try LlamaEngine.load(path: path, options: options) }
         }.value
@@ -97,12 +103,14 @@ final class ChatSession {
 
         switch result {
         case .success(let engine):
-            takeChat(as: .device(model.url))
+            takeChat(as: owner)
             self.engine = engine
             loadedModel = model
             measurements.append(Measurement(model: model.name, kind: .load(engine.report, before: before, after: after)))
             if engine.report.usesFallbackTemplate {
-                messages.append(ChatMessage(role: .notice, text: "This model's chat template is not one llama.cpp knows, so chatml is used. Replies may be off."))
+                // Before the chat, and once: a kept chat may already have it.
+                messages.removeAll { $0.role == .notice }
+                messages.insert(ChatMessage(role: .notice, text: "This model's chat template is not one llama.cpp knows, so chatml is used. Replies may be off."), at: 0)
             }
         case .failure(let error):
             lastError = error.localizedDescription
@@ -117,6 +125,8 @@ final class ChatSession {
         guard loadingModel == nil else { return }
         switches += 1
         let id = switches
+        switchesWaiting += 1
+        defer { switchesWaiting -= 1 }
         pendingRemote = model
         await endReply()
         guard id == switches else { return }
@@ -135,6 +145,8 @@ final class ChatSession {
         guard remote != nil || pendingRemote != nil else { return }
         switches += 1
         let id = switches
+        switchesWaiting += 1
+        defer { switchesWaiting -= 1 }
         pendingRemote = nil
         guard remote != nil else { return } // a model on this device stays
         await endReply()
@@ -142,11 +154,13 @@ final class ChatSession {
         remote = nil
     }
 
-    /// A key accepted at `baseURL` replaces the one used there by the active model, or by
-    /// the one about to be.
+    /// The key for `baseURL` changed: one was accepted there, or it was cleared (nil). The
+    /// active model at that scheme, host and port uses it from the next request on, and so
+    /// does the one about to be.
     func keyChanged(to key: RemoteKey?, at baseURL: URL) {
-        if pendingRemote?.baseURL == baseURL { pendingRemote?.key = key }
-        guard let remote, remote.model.baseURL == baseURL, remote.model.key != key else { return }
+        let origin = RemoteAddress.origin(of: baseURL)
+        if let pending = pendingRemote, RemoteAddress.origin(of: pending.baseURL) == origin { pendingRemote?.key = key }
+        guard let remote, RemoteAddress.origin(of: remote.model.baseURL) == origin else { return }
         remote.use(key)
     }
 
@@ -154,6 +168,8 @@ final class ChatSession {
         guard loadingModel == nil else { return }
         switches += 1
         let id = switches
+        switchesWaiting += 1
+        defer { switchesWaiting -= 1 }
         pendingRemote = nil
         await endReply()
         guard id == switches else { return }
@@ -194,17 +210,17 @@ final class ChatSession {
     @discardableResult
     func send(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, activeModelName != nil, !isGenerating, !isBlocked() else { return false }
+        guard !trimmed.isEmpty, activeModelName != nil, !isGenerating, !isSwitching, !isBlocked() else { return false }
         messages.append(ChatMessage(role: .user, text: trimmed))
         respond()
         return true
     }
 
     /// Replaces the last reply with a new one, or asks again for one that never came. The
-    /// old one comes back unless the new one has text and is finished, or was stopped by
+    /// old one comes back unless the new one has an answer and is finished, or was stopped by
     /// the person.
     func regenerate() {
-        guard activeModelName != nil, !isGenerating, let last = messages.last, last.role != .notice,
+        guard activeModelName != nil, !isGenerating, !isSwitching, let last = messages.last, last.role != .notice,
               !isBlocked() else { return }
         if last.role == .assistant { messages.removeLast() }
         respond(replacing: last.role == .assistant ? last : nil)
@@ -274,13 +290,16 @@ final class ChatSession {
             }
             guard let self else { return }
             if let index = self.index(of: reply) {
-                let isBlank = self.messages[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                if let old, isBlank || !(finished || self.stoppedByPerson) {
+                let text = self.messages[index].text
+                let isBlank = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                // Reasoning alone doesn't replace an answer.
+                let hasAnswer = !Self.stripReasoning(text).isEmpty
+                if let old, !hasAnswer || !(finished || self.stoppedByPerson) {
                     self.messages[index] = old
                 } else if isBlank {
                     self.messages.remove(at: index)
                 }
-                if isBlank, finished { self.lastError = "The model sent an empty reply." }
+                if finished, isBlank || (old != nil && !hasAnswer) { self.lastError = "The model sent an empty reply." }
             }
             self.isGenerating = false
         }
@@ -306,7 +325,7 @@ final class ChatSession {
     // MARK: Benchmark
 
     func runBenchmark() async {
-        guard let engine, let model = loadedModel, !isGenerating, !isBenchmarking else { return }
+        guard let engine, let model = loadedModel, !isGenerating, !isSwitching, !isBenchmarking else { return }
         isBenchmarking = true
         defer { isBenchmarking = false }
         messages.removeAll() // the benchmark clears the KV cache

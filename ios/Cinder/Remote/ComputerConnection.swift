@@ -36,6 +36,9 @@ final class ComputerConnection {
             key.text = newValue
             // Emptying the field removes the saved key too, or it would come back by itself.
             if newValue.isEmpty, let url, keys.load()?.belongs(to: url) == true { keys.save(nil) }
+            // A model in use there stops sending it too.
+            if newValue.isEmpty, let url { onKeyChanged(url, nil) }
+            keyWasCleared = false
             // The list was read with the old key; the new one needs its own Connect.
             cancel()
             forget()
@@ -48,7 +51,14 @@ final class ComputerConnection {
     private(set) var connectedKey: RemoteKey?
     private(set) var connecting = false
     private(set) var problem: String?
-    @ObservationIgnored var onConnected: (URL, RemoteKey?) -> Void = { _, _ in }
+    /// The key field was emptied by a change of address, not by the person.
+    private(set) var keyWasCleared = false
+    /// The server accepted this key, or the person emptied the field (nil).
+    @ObservationIgnored var onKeyChanged: (URL, RemoteKey?) -> Void = { _, _ in }
+    /// Reads the server's models; the tests put a slower one in its place.
+    @ObservationIgnored var listModels: @Sendable (URL, RemoteKey?, any RemoteTransport, Int) async throws -> [String] = {
+        try await RemoteEngine.models(baseURL: $0, key: $1, transport: $2, since: $3)
+    }
 
     private var key = KeyField()
     @ObservationIgnored private var attempt: Task<Void, Never>?
@@ -81,14 +91,20 @@ final class ComputerConnection {
             problem = error.localizedDescription
             return nil
         }
+        // Nothing would be sent, so the key isn't tied to this address either.
+        if let block = AppSettings.computerBlock {
+            problem = block.localizedDescription
+            return nil
+        }
         let used = key.key(for: url)
-        let transport = transport
+        keyWasCleared = false
+        let transport = transport, listModels = listModels, blocks = AppSettings.computerBlocks
         let id = attempts
         connecting = true
         let task = Task {
             let result: Result<[String], Error>
             do {
-                result = .success(try await RemoteEngine.models(baseURL: url, key: used, transport: transport))
+                result = .success(try await listModels(url, used, transport, blocks))
             } catch {
                 result = .failure(error)
             }
@@ -97,11 +113,12 @@ final class ComputerConnection {
             attempt = nil
             switch result {
             case .success(let found):
-                keys.save(used)
+                // Without a key here, the one saved for another address stays.
+                if used != nil || keys.load()?.belongs(to: url) == true { keys.save(used) }
                 models = found
                 connected = url
                 connectedKey = used
-                onConnected(url, used)
+                onKeyChanged(url, used)
             case .failure(let error):
                 problem = RemoteEngine.message(for: error)
             }
@@ -126,7 +143,9 @@ final class ComputerConnection {
     private func addressChanged() {
         cancel()
         forget()
+        let hadKey = !key.text.isEmpty
         key.addressChanged(to: url, saved: keys.load())
+        keyWasCleared = key.text.isEmpty && (hadKey || keyWasCleared)
     }
 
     private func forget() {

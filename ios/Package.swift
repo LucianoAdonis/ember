@@ -12,6 +12,7 @@ let package = Package(
         .target(name: "CinderCore", path: ".", sources: [
             "Cinder/Engine/ChatTypes.swift",
             "Cinder/Remote/ComputerConnection.swift",
+            "Cinder/Remote/HTTPTransport.swift",
             "Cinder/Remote/NoRedirects.swift",
             "Cinder/Remote/RemoteEngine.swift",
             "Cinder/Remote/RemoteGate.swift",
@@ -20,7 +21,9 @@ let package = Package(
             "Cinder/Remote/RemoteTransport.swift",
             "Cinder/Store/AppSettings.swift",
             "Cinder/Store/ChatSession.swift",
+            "Cinder/Store/FileIdentity.swift",
             "Tests/Stubs/DeviceStubs.swift",
+            "Tests/Stubs/URLSessionBytes.swift",
         ]),
         .testTarget(name: "CinderCoreTests", dependencies: ["CinderCore"], path: "Tests/CinderCoreTests"),
     ],

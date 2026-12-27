@@ -19,7 +19,7 @@ struct ModelsView: View {
                         .swipeActions {
                             Button("Delete", role: .destructive) {
                                 Task {
-                                    if session.loadedModel == model { await session.unload() }
+                                    if session.loadedModel?.url == model.url { await session.unload() }
                                     store.delete(model)
                                 }
                             }

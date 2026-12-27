@@ -50,7 +50,7 @@ struct ChatView: View {
         switch session.chatOwner {
         case .computer(_, let name):
             return "Disconnected. To continue this chat, use \(name) again in Models > On your computer. Choosing another model starts a new chat."
-        case .device(let url):
+        case .device(let url, _):
             return "No model is loaded. To continue this chat, load \(url.deletingPathExtension().lastPathComponent) again in Models. Choosing another model starts a new chat."
         case nil:
             return "Choose a model in Models to start a chat."

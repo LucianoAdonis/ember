@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// The real transport. Nothing is cached on disk, system proxies are skipped and
 /// redirects are refused, so a chat goes to the address the person typed.
@@ -7,7 +10,9 @@ struct HTTPTransport: RemoteTransport {
         let config = Self.configuration()
         // Listing models is the first request, the one that brings up iOS's local
         // network question; waiting lets it go through once the person allows it.
+        #if !canImport(FoundationNetworking) // read-only on Linux, where only the tests build this
         config.waitsForConnectivity = true
+        #endif
         config.timeoutIntervalForRequest = 10
         config.timeoutIntervalForResource = 30
         let session = Self.session(config)

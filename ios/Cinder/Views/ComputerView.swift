@@ -36,6 +36,11 @@ struct ComputerView: View {
                         .submitLabel(.go)
                         .onSubmit { connection.connect() }
                     SecureField("API key, if your server asks for one", text: $connection.keyText)
+                    if connection.keyWasCleared {
+                        Text("The key was cleared because it belonged to the previous address. Type it again if this one needs it.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
                     Button {
                         connection.connect()
                     } label: {
@@ -69,7 +74,7 @@ struct ComputerView: View {
         .navigationTitle("On your computer")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            connection.onConnected = { [session] url, key in session.keyChanged(to: key, at: url) }
+            connection.onKeyChanged = { [session] url, key in session.keyChanged(to: key, at: url) }
             connection.appeared()
         }
         .onDisappear { connection.cancel() }

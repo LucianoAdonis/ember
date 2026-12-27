@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// Settings that decide what the app may reach on the network. Cinder talks to
 /// huggingface.co (and its download CDN) and to raw.githubusercontent.com for the
@@ -21,15 +22,24 @@ enum AppSettings {
     /// on it even if the setting is changed back at once.
     static let computerBlocked = Notification.Name("CinderComputerBlocked")
 
+    /// How often that has happened, so a request about to start can tell it missed one.
+    static var computerBlocks: Int { blocks.withLock { $0 } }
+    private static let blocks = Mutex(0)
+
+    private static func block() {
+        blocks.withLock { $0 += 1 }
+        NotificationCenter.default.post(name: computerBlocked, object: nil)
+    }
+
     // Every switch in the app goes through these two, so none is missed.
     static func setOffline(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: offlineKey)
-        if on { NotificationCenter.default.post(name: computerBlocked, object: nil) }
+        if on { block() }
     }
 
     static func setComputerEnabled(_ on: Bool) {
         UserDefaults.standard.set(on, forKey: computerKey)
-        if !on { NotificationCenter.default.post(name: computerBlocked, object: nil) }
+        if !on { block() }
     }
 
     static var adultConfirmed: Bool { UserDefaults.standard.bool(forKey: adultKey) }

@@ -5,10 +5,14 @@ temporary copy and expects `swift test` to fail. Changes nothing here and needs 
     scripts/check-protections.py            # all of them
     scripts/check-protections.py chat key   # those whose name contains a word
 """
-import pathlib, re, shutil, subprocess, sys, tempfile
+import os, pathlib, re, shutil, signal, subprocess, sys, tempfile
 
 SESSION, TRANSPORT = "Cinder/Store/ChatSession.swift", "Cinder/Remote/RemoteTransport.swift"
 CONNECTION, KEY = "Cinder/Remote/ComputerConnection.swift", "Cinder/Remote/RemoteKey.swift"
+HTTP, GATE = "Cinder/Remote/HTTPTransport.swift", "Cinder/Remote/RemoteGate.swift"
+
+# Seconds for one run of the tests; one that hangs is stopped and reported.
+LIMIT = 300
 
 # name, file, the protection, what is left without it, a test that must notice
 PROTECTIONS = [
@@ -24,7 +28,7 @@ PROTECTIONS = [
      'takeChat(as: .computer(model.baseURL, model: ""))',
      "testNoRouteSendsAChatToAnotherModel"),
     ("chat rule: models on the device take part", SESSION,
-     "            takeChat(as: .device(model.url))\n", "",
+     "            takeChat(as: owner)\n", "",
      "testNoRouteSendsAChatToAnotherModel"),
     ("crash: cancelling doesn't close the session", TRANSPORT,
      """        defer { close() }
@@ -40,7 +44,7 @@ PROTECTIONS = [
 """,
      "testCancelledBeforeOpeningOpensNothing"),
     ("key accepted during a switch", SESSION,
-     "if pendingRemote?.baseURL == baseURL { pendingRemote?.key = key }", "",
+     "if let pending = pendingRemote, RemoteAddress.origin(of: pending.baseURL) == origin { pendingRemote?.key = key }", "",
      "testAKeyAcceptedDuringASwitchIsTheOneUsed"),
     ("failed load keeps the chat", SESSION,
      "        dropModel() // free", "        dropModel(); messages.removeAll() // free",
@@ -57,6 +61,71 @@ PROTECTIONS = [
     ("used key cleared with its address", KEY,
      "if let origin, origin != url.map(RemoteAddress.origin) {", "if false {",
      "testUsedKeyIsClearedWhenTheAddressChanges"),
+    ("chat rule: a replaced file is another model", SESSION,
+     "FileIdentity(of: model.url))", 'FileIdentity(of: URL(fileURLWithPath: "/")))',
+     "testAReplacedFileDoesNotGetTheOldFilesChat"),
+    ("crash: the real transport uses StreamLifetime", HTTP,
+     """        try await StreamLifetime.run {
+            let (bytes, response) = try await session.bytes(for: request)
+            let task = bytes.task
+            return (((response as? HTTPURLResponse)?.statusCode ?? 0, bytes), { task.cancel() })
+        } read: { status, bytes in
+            try await read(status, bytes)
+        } close: {
+            session.invalidateAndCancel()
+        }
+""",
+     """        try await withTaskCancellationHandler {
+            let (bytes, response) = try await session.bytes(for: request)
+            try await read((response as? HTTPURLResponse)?.statusCode ?? 0, bytes)
+        } onCancel: { session.invalidateAndCancel() }
+""",
+     "testTheRealTransportNeverOpensOnAClosedSession"),
+    ("cleared key leaves the model in use", CONNECTION,
+     "if newValue.isEmpty, let url { onKeyChanged(url, nil) }", "",
+     "testClearingTheKeyReachesTheModelInUse"),
+    ("key of another address leaves the active one alone", SESSION,
+     "guard let remote, RemoteAddress.origin(of: remote.model.baseURL) == origin else", "guard let remote else",
+     "testANewKeyReachesTheActiveModel"),
+    ("late success of an old attempt", CONNECTION,
+     "guard id == attempts else { return } // edited", "if false { return } // edited",
+     "testASuccessThatArrivesAfterAnEditIsIgnored"),
+    ("another address's key survives a connect without one", CONNECTION,
+     "if used != nil || keys.load()?.belongs(to: url) == true { keys.save(used) }", "keys.save(used)",
+     "testConnectingWithoutAKeyKeepsAnotherAddressesKey"),
+    ("refused connect doesn't tie the key", CONNECTION,
+     "if let block = AppSettings.computerBlock {", "if let block = AppSettings.computerBlock, false {",
+     "testARefusedConnectDoesNotTieTheKey"),
+    ("switch: an older disconnect gives up", SESSION,
+     "        guard id == switches else { return }\n        remote = nil", "        remote = nil",
+     "testAnOlderDisconnectDoesNotUndoANewerUse"),
+    ("switch: an older unload gives up", SESSION,
+     "        guard id == switches else { return }\n        dropModel()\n        messages", "        dropModel()\n        messages",
+     "testAnOlderUnloadDoesNotUndoANewerUse"),
+    ("switch: one load at a time", SESSION,
+     "    func load(_ model: ModelFile) async {\n        guard loadingModel == nil else { return }", "    func load(_ model: ModelFile) async {",
+     "testASecondLoadIsRefusedDuringALoad"),
+    ("switch: nothing is sent meanwhile", SESSION,
+     "!isGenerating, !isSwitching, !isBlocked()", "!isGenerating, !isBlocked()",
+     "testNothingIsSentWhileASwitchWaits"),
+    ("block already lifted still counts", GATE,
+     "        if AppSettings.computerBlocks != blocks { throw RemoteError.interrupted }\n", "",
+     "testABlockAlreadyLiftedStillCounts"),
+    ("template notice comes once, before the chat", SESSION,
+     "                messages.removeAll { $0.role == .notice }\n", "",
+     "testReloadingShowsTheNoticeOnceAndStillRegenerates"),
+    ("reasoning alone keeps the old answer", SESSION,
+     "if let old, !hasAnswer ||", "if let old, isBlank ||",
+     "testReasoningAloneDoesNotReplaceAnAnswer"),
+    ("notices stay out of what is sent", SESSION,
+     "for message in messages where message.role != .notice {", "for message in messages {",
+     "testReloadingShowsTheNoticeOnceAndStillRegenerates"),
+    ("reasoning stays out of what is sent", SESSION,
+     "message.role == .assistant ? Self.stripReasoning(message.text) : message.text", "message.text",
+     "testReasoningIsNotSentBack"),
+    ("unloading ends the chat", SESSION,
+     "        dropModel()\n        messages.removeAll()\n", "        dropModel()\n",
+     "testUnloadingEndsTheReplyAndTheChat"),
 ]
 
 
@@ -75,11 +144,21 @@ def main():
             shutil.copytree(ios / folder, copy / folder)
 
         def failing_tests():
-            run = subprocess.run(["swift", "test", "--scratch-path", build], cwd=copy, capture_output=True, text=True)
-            output = run.stdout + run.stderr
-            if "error:" in output and "Executed" not in output:
+            run = subprocess.Popen(["swift", "test", "--scratch-path", build], cwd=copy, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                output, _ = run.communicate(timeout=LIMIT)
+            except subprocess.TimeoutExpired:
+                os.killpg(run.pid, signal.SIGKILL)  # only this run and the tests it started
+                run.communicate()
+                return 1, {f"nothing ended in {LIMIT} s"}
+            if "Test Suite" not in output:
                 sys.exit("It doesn't build:\n" + output[-2000:])
-            return run.returncode, set(re.findall(r"Test Case '.*?(test\w+)\]?' failed", output))
+            failed = set(re.findall(r"Test Case '.*?(test\w+)\]?' failed", output))
+            started = re.findall(r"Test Case '.*?(test\w+)\]?' started", output)
+            if run.returncode and "Executed" not in output[-2000:]:
+                failed.update(started[-1:])  # the process ended in the middle of this one
+            return run.returncode, failed
 
         code, failed = failing_tests()
         if code:
@@ -94,7 +173,7 @@ def main():
             path.write_text(original)
             noticed = test in failed
             failures += not noticed
-            print(f"{'noticed' if noticed else 'NOT NOTICED'}  {name}  ({len(failed)} tests fail)", flush=True)
+            print(f"{'noticed' if noticed else 'NOT NOTICED'}  {name}  ({', '.join(sorted(failed)) or 'every test passes'})", flush=True)
     sys.exit(1 if failures else 0)
 
 

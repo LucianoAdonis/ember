@@ -78,6 +78,26 @@ final class StreamLifetimeTests: XCTestCase {
         XCTAssertEqual(log, ["open", "close"])
     }
 
+    #if canImport(FoundationNetworking)
+    /// The real HTTPTransport over a stand-in for `bytes(for:)` that sends nothing. If it ever
+    /// closes the session on cancel again, the test process ends here ("Session invalidated").
+    func testTheRealTransportNeverOpensOnAClosedSession() async throws {
+        let request = URLRequest(url: try XCTUnwrap(URL(string: "http://192.168.1.20:1234/v1/chat/completions")))
+        for cancelled in [true, false] {
+            let read = await Task {
+                if cancelled { cancelThisTask() }
+                var status: Int?
+                try? await HTTPTransport().stream(request) { code, bytes in
+                    status = code
+                    for try await _ in bytes {}
+                }
+                return status
+            }.value
+            XCTAssertEqual(read, cancelled ? nil : 200)
+        }
+    }
+    #endif
+
     /// The same through the chat: Stop in the same breath as Send, before the request starts.
     @MainActor
     func testStopRightAfterSendNeverUsesAClosedSession() async throws {

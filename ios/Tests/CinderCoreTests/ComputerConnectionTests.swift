@@ -101,7 +101,7 @@ final class ComputerConnectionTests: XCTestCase {
         let one = ScriptedTransport(body: modelList("a")), two = ScriptedTransport(body: modelList("a"))
         let connection = connection(TransportQueue(one, two), key: "wrong")
         var accepted: [String?] = []
-        connection.onConnected = { accepted.append($1?.value) }
+        connection.onKeyChanged = { accepted.append($1?.value) }
         connection.connect()
         try await eventually { connection.connected != nil }
         connection.keyText = "right"
@@ -203,5 +203,97 @@ final class ComputerConnectionTests: XCTestCase {
         connection.keyText = "key-onee"
         connection.address = "192.168.1.21"
         XCTAssertEqual(connection.keyText, "")
+    }
+
+    /// A server that answered just before the edit: its success arrives after it.
+    func testASuccessThatArrivesAfterAnEditIsIgnored() async throws {
+        let connection = connection(ScriptedTransport(), key: "key-one")
+        var accepted = 0
+        connection.onKeyChanged = { _, _ in accepted += 1 }
+        let (answer, signal) = AsyncStream.makeStream(of: Void.self)
+        let (asked, ask) = AsyncStream.makeStream(of: Void.self)
+        connection.listModels = { _, _, _, _ in
+            ask.yield()
+            await Task.detached { for await _ in answer { break } }.value // whatever is cancelled
+            return ["old"]
+        }
+        let attempt = connection.connect()
+        for await _ in asked { break }
+        connection.address = "192.168.1.21"
+        signal.yield()
+        await attempt?.value
+        XCTAssertNil(connection.connected)
+        XCTAssertEqual(connection.models, [])
+        XCTAssertNil(keys.saved)
+        XCTAssertEqual(keys.saves, 0)
+        XCTAssertEqual(accepted, 0)
+    }
+
+    /// The whole way: once the field is emptied, the model in use sends no key.
+    func testClearingTheKeyReachesTheModelInUse() async throws {
+        let chat = ScriptedTransport()
+        chat.sendText("hi"); chat.finish(); chat.end()
+        let queue = TransportQueue(ScriptedTransport(body: modelList("m")), chat)
+        let session = ChatSession(transport: queue)
+        let connection = connection(queue, key: "key-one")
+        connection.onKeyChanged = { session.keyChanged(to: $1, at: $0) }
+        await connection.connect()?.value
+        await session.use(RemoteModel(baseURL: try XCTUnwrap(connection.connected), key: connection.connectedKey, name: "m"))
+        XCTAssertEqual(session.remote?.model.key?.value, "key-one")
+        connection.keyText = ""
+        session.send("first")
+        try await eventually { !session.isGenerating }
+        XCTAssertEqual(chat.requests.count, 1)
+        XCTAssertNil(auth(chat))
+        XCTAssertNil(keys.saved)
+    }
+
+    /// Changing the address clears the field by itself; that says nothing about the old address's key.
+    func testLeavingAnAddressDoesNotTakeItsKeyFromTheModelInUse() async throws {
+        let connection = connection(ScriptedTransport(body: modelList("a")), key: "key-one")
+        await connection.connect()?.value
+        connection.onKeyChanged = { _, _ in XCTFail("no key changed") }
+        connection.address = "192.168.1.21"
+        XCTAssertEqual(connection.keyText, "")
+        XCTAssertEqual(keys.saved?.value, "key-one")
+    }
+
+    func testARefusedConnectDoesNotTieTheKey() async throws {
+        let transport = ScriptedTransport(body: modelList("a"))
+        let connection = connection(transport, key: "key-one")
+        AppSettings.setOffline(true)
+        XCTAssertNil(connection.connect())
+        XCTAssertEqual(connection.problem, RemoteError.offline.localizedDescription)
+        AppSettings.setOffline(false)
+        connection.address = "192.168.1.20:8080"
+        XCTAssertEqual(connection.keyText, "key-one")
+        XCTAssertFalse(connection.keyWasCleared)
+        XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testAKeyClearedByAnAddressChangeIsExplained() async throws {
+        let connection = connection(ScriptedTransport(body: modelList("a")), key: "key-one")
+        await connection.connect()?.value
+        XCTAssertFalse(connection.keyWasCleared)
+        connection.address = "192.168.1.2"
+        XCTAssertTrue(connection.keyWasCleared)
+        connection.address = "192.168.1.21" // still typing
+        XCTAssertTrue(connection.keyWasCleared)
+        connection.address = "192.168.1.20" // back, and so is the saved key
+        XCTAssertFalse(connection.keyWasCleared)
+        XCTAssertEqual(connection.keyText, "key-one")
+        connection.address = "192.168.1.21"
+        connection.keyText = "key-two"
+        XCTAssertFalse(connection.keyWasCleared)
+    }
+
+    func testConnectingWithoutAKeyKeepsAnotherAddressesKey() async throws {
+        let connection = connection(TransportQueue(ScriptedTransport(body: modelList("a")), ScriptedTransport(body: modelList("b"))), key: "key-one")
+        await connection.connect()?.value
+        connection.address = "192.168.1.21"
+        await connection.connect()?.value
+        XCTAssertEqual(connection.models, ["b"])
+        connection.address = "192.168.1.20"
+        XCTAssertEqual(connection.keyText, "key-one")
     }
 }

@@ -35,7 +35,9 @@ final class LocalScript: @unchecked Sendable {
     static let shared = LocalScript()
     private let lock = NSLock()
     private var _failsToLoad = false, _finishes = false, _holdsStop = false
-    private var _stops = 0
+    private var _stops = 0, _benchmarks = 0
+    private var _loads: [String] = []
+    private var _answer = "local", _fallback = false
     private var _sent: [[ChatTurn]] = []
     private var held: [() -> Void] = []
 
@@ -44,13 +46,25 @@ final class LocalScript: @unchecked Sendable {
     var finishes: Bool { get { lock.withLock { _finishes } } set { lock.withLock { _finishes = newValue } } }
     /// A stopped reply ends only at `releaseStops()`, as while a long prompt is being read.
     var holdsStop: Bool { get { lock.withLock { _holdsStop } } set { lock.withLock { _holdsStop = newValue } } }
+    /// The text of every reply.
+    var answer: String { get { lock.withLock { _answer } } set { lock.withLock { _answer = newValue } } }
+    /// Models load with a chat template llama.cpp doesn't know.
+    var usesFallbackTemplate: Bool { get { lock.withLock { _fallback } } set { lock.withLock { _fallback = newValue } } }
+    /// The path of every file that loaded.
+    var loads: [String] { lock.withLock { _loads } }
+    var benchmarks: Int { lock.withLock { _benchmarks } }
     var stops: Int { lock.withLock { _stops } }
     /// The turns of every request to a model on the device.
     var sent: [[ChatTurn]] { lock.withLock { _sent } }
 
     func reset() {
-        lock.withLock { (_failsToLoad, _finishes, _holdsStop, _stops, _sent, held) = (false, false, false, 0, [], []) }
+        lock.withLock {
+            (_failsToLoad, _finishes, _holdsStop, _stops, _sent, held) = (false, false, false, 0, [], [])
+            (_loads, _benchmarks, _answer, _fallback) = ([], 0, "local", false)
+        }
     }
+    func loaded(_ path: String) { lock.withLock { _loads.append(path) } }
+    func benchmarked() { lock.withLock { _benchmarks += 1 } }
     func record(_ turns: [ChatTurn]) { lock.withLock { _sent.append(turns) } }
     func stopped(_ end: @escaping () -> Void) {
         let now = lock.withLock { () -> Bool in
@@ -70,7 +84,7 @@ final class LocalScript: @unchecked Sendable {
     }
 }
 
-/// A model on the device that answers "local", as `LocalScript` says.
+/// A model on the device that answers as `LocalScript` says.
 final class LlamaEngine: @unchecked Sendable {
     let report: LoadReport
     private let lock = NSLock()
@@ -78,13 +92,14 @@ final class LlamaEngine: @unchecked Sendable {
 
     private init(options: LoadOptions) {
         report = LoadReport(modelDescription: "", fileBytes: 0, parameterCount: 0, loadSeconds: 0, contextLength: 0,
-                            batchSize: 0, threads: 0, options: options, chatTemplate: nil, usesFallbackTemplate: false)
+                            batchSize: 0, threads: 0, options: options, chatTemplate: nil, usesFallbackTemplate: LocalScript.shared.usesFallbackTemplate)
     }
 
     struct LoadFailed: Error {}
 
     static func load(path: String, options: LoadOptions) throws -> LlamaEngine {
         if LocalScript.shared.failsToLoad { throw LoadFailed() }
+        LocalScript.shared.loaded(path)
         return LlamaEngine(options: options)
     }
 
@@ -92,7 +107,7 @@ final class LlamaEngine: @unchecked Sendable {
         LocalScript.shared.record(messages)
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: GenerationEvent.self)
         lock.withLock { reply = continuation }
-        continuation.yield(.text("local"))
+        continuation.yield(.text(LocalScript.shared.answer))
         if LocalScript.shared.finishes { Self.end(continuation, .endOfTurn) }
         return stream
     }
@@ -111,6 +126,7 @@ final class LlamaEngine: @unchecked Sendable {
 
     func reset() async {}
     func benchmark() async throws -> BenchmarkResult {
-        BenchmarkResult(promptTokens: 0, promptTokensPerSecond: 0, generatedTokens: 0, generationTokensPerSecond: 0)
+        LocalScript.shared.benchmarked()
+        return BenchmarkResult(promptTokens: 0, promptTokensPerSecond: 0, generatedTokens: 0, generationTokensPerSecond: 0)
     }
 }
