@@ -9,7 +9,10 @@ let package = Package(
     name: "CinderCore",
     platforms: [.macOS(.v15), .iOS(.v18)],
     targets: [
-        .target(name: "CinderCore", path: ".", sources: [
+        .target(name: "CinderCore", path: ".", exclude: [
+            // Would be built as resources, with tools that only a Mac has.
+            "Cinder/Resources",
+        ], sources: [
             "Cinder/Engine/ChatTypes.swift",
             "Cinder/Remote/ComputerConnection.swift",
             "Cinder/Remote/HTTPTransport.swift",

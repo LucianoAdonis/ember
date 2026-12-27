@@ -61,6 +61,7 @@ jobs:
       - name: Tests
         working-directory: ios
         run: |
+          unset DEVELOPER_DIR # there is no Xcode here, and swift would look for it
           swift --version
           swift test --scratch-path "$RUNNER_TEMP/tests"
 
