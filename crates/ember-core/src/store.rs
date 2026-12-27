@@ -5,10 +5,12 @@
 //! keys) is sealed with the vault key before it touches the disk. Only ids,
 //! timestamps, roles and a few flags stay readable.
 
+use std::cell::Cell;
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::Local;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
@@ -23,6 +25,8 @@ pub struct Store {
     conn: Connection,
     key: Option<VaultKey>,
     vault_enabled: bool,
+    /// The database is from an older version and couldn't be updated yet; see `finish_update`.
+    update_pending: Cell<bool>,
 }
 
 fn now() -> String {
@@ -106,22 +110,57 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
 ];
 const SCHEMA_VERSION: i64 = 1;
 
-/// Brings a database made by an older version up to date. Safe to run on every start.
-fn migrate(conn: &Connection) -> Result<()> {
-    for (table, column, kind) in ADDED_COLUMNS {
-        let known: bool = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
-            [table, column],
-            |r| Ok(r.get::<_, i64>(0)? > 0),
+/// The columns an older database still lacks.
+fn missing_columns(
+    conn: &Connection,
+) -> Result<Vec<&'static (&'static str, &'static str, &'static str)>> {
+    let mut missing = Vec::new();
+    for added in ADDED_COLUMNS {
+        let known: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1, 'main') WHERE name = ?2",
+            [added.0, added.1],
+            |r| r.get(0),
         )?;
-        if !known {
-            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+        if known == 0 {
+            missing.push(added);
         }
     }
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version < SCHEMA_VERSION {
+    Ok(missing)
+}
+
+/// Brings a database made by an older version up to date. Safe to run on every start, and
+/// writes nothing when there is nothing to do.
+fn migrate(conn: &Connection) -> Result<()> {
+    let version = || conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    if missing_columns(conn)?.is_empty() && version()? >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    // Takes the write lock before looking again: another Ember may be doing the same.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    for (table, column, kind) in missing_columns(conn)? {
+        conn.execute_batch(&format!(
+            "ALTER TABLE main.{table} ADD COLUMN {column} {kind};"
+        ))?;
+    }
+    if version()? < SCHEMA_VERSION {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Lets an older database that can't be updated right now (locked by another program, read-only,
+/// disk full) be read as it is: a temporary view stands in front of `memories` with the new
+/// columns empty. Nothing is written to the file.
+fn read_as_is(conn: &Connection) -> Result<()> {
+    let empty: String = missing_columns(conn)?
+        .iter()
+        .map(|(_, column, _)| format!(", NULL AS {column}"))
+        .collect();
+    conn.execute_batch(&format!(
+        "PRAGMA temp_store = MEMORY;
+         CREATE TEMP VIEW memories AS SELECT *{empty} FROM main.memories;"
+    ))?;
     Ok(())
 }
 
@@ -146,14 +185,35 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
         conn.execute_batch(SCHEMA)?;
-        migrate(&conn)?;
+        // An update that can't be made now must not keep anyone out of their chats: it is made
+        // before the next change to a memory instead (`finish_update`).
+        conn.busy_timeout(Duration::from_secs(1))?;
+        let updated = migrate(&conn);
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let update_pending = updated.is_err() && !missing_columns(&conn)?.is_empty();
+        if update_pending {
+            read_as_is(&conn)?;
+        }
         let vault_enabled: bool =
             conn.query_row("SELECT COUNT(*) FROM vault", [], |r| r.get::<_, i64>(0))? > 0;
         Ok(Self {
             conn,
             key: None,
             vault_enabled,
+            update_pending: Cell::new(update_pending),
         })
+    }
+
+    /// Makes the update that wasn't possible when the database was opened. Needed before
+    /// anything that writes to `memories`, and must run outside a transaction.
+    fn finish_update(&self) -> Result<()> {
+        if self.update_pending.get() {
+            migrate(&self.conn)?;
+            self.conn
+                .execute_batch("DROP VIEW IF EXISTS temp.memories;")?;
+            self.update_pending.set(false);
+        }
+        Ok(())
     }
 
     // ---- vault ----
@@ -238,6 +298,7 @@ impl Store {
             ("feedback", "id", &["note", "reply"]),
             ("settings", "key", &["value"]),
         ];
+        self.finish_update()?;
         let tx = self.conn.transaction()?;
         for (table, idcol, cols) in COLS {
             let select = format!("SELECT {idcol}, {} FROM {table}", cols.join(", "));
@@ -631,6 +692,7 @@ impl Store {
     /// Deletes this message and everything after it (rewind), and undoes what the character
     /// learned from those messages: new facts go, and facts they replaced are true again.
     pub fn rewind_to(&self, id: &str) -> Result<()> {
+        self.finish_update()?;
         let (chat_id, seq): (String, i64) = self
             .conn
             .query_row(
@@ -848,6 +910,7 @@ impl Store {
         source_message_id: Option<&str>,
     ) -> Result<Memory> {
         self.ensure_open()?;
+        self.finish_update()?;
         let m = Memory {
             id: new_id(),
             character_id: character_id.into(),
@@ -870,6 +933,7 @@ impl Store {
     /// came from no longer takes it away.
     pub fn update_memory(&self, id: &str, text: &str, category: &str, pinned: bool) -> Result<()> {
         self.ensure_open()?;
+        self.finish_update()?;
         let old: Option<String> = self
             .conn
             .query_row("SELECT text FROM memories WHERE id = ?1", [id], |r| {
@@ -896,6 +960,7 @@ impl Store {
     }
 
     pub fn delete_memory(&self, id: &str) -> Result<()> {
+        self.finish_update()?;
         self.conn
             .execute("DELETE FROM memories WHERE id = ?1", [id])?;
         Ok(())
@@ -903,6 +968,7 @@ impl Store {
 
     /// Makes a past memory true again.
     pub fn restore_memory(&self, id: &str) -> Result<()> {
+        self.finish_update()?;
         self.conn.execute(
             "UPDATE memories SET retired_at = NULL, retired_by = NULL WHERE id = ?1",
             [id],
@@ -933,6 +999,7 @@ impl Store {
         if still_there == 0 {
             return Ok(());
         }
+        self.finish_update()?;
         let tx = self.conn.unchecked_transaction()?;
         let mut c = self.get_character(character_id)?;
         let step = |old: u8, new: Option<i64>| -> u8 {
@@ -1252,6 +1319,92 @@ mod tests {
         s.delete_message(&ids[0]).unwrap();
         assert_eq!(s.get_summary(&chat.id).unwrap().unwrap().0, 2);
         assert_eq!(s.get_summary(&later.id).unwrap().unwrap().0, 3);
+    }
+
+    /// A database as Ember 0.3.0 left it, with one memory.
+    fn from_0_3_0(dir: &Path) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("ember.db");
+        let s = Store::open(&path).unwrap();
+        let c = mia(&s);
+        s.add_memory(&c.id, "Leo has a cat", "", false).unwrap();
+        s.conn
+            .execute_batch(
+                "ALTER TABLE memories DROP COLUMN source_message_id;
+                 ALTER TABLE memories DROP COLUMN retired_at;
+                 ALTER TABLE memories DROP COLUMN retired_by;
+                 PRAGMA user_version = 0;",
+            )
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn a_locked_older_database_opens_and_is_updated_later() {
+        let dir = std::env::temp_dir().join(format!("ember-test-{}", Uuid::new_v4()));
+        let path = from_0_3_0(&dir);
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let mut s = Store::open(&path).unwrap();
+        let c = s.list_characters().unwrap().remove(0);
+        let cat = s.list_memories(&c.id).unwrap().remove(0);
+        assert_eq!(cat.text, "Leo has a cat");
+        assert!(s.list_past_memories(&c.id).unwrap().is_empty());
+        s.conn.busy_timeout(Duration::from_millis(10)).unwrap();
+        assert!(s.add_memory(&c.id, "Leo has a dog", "", false).is_err());
+        assert!(s.set_passphrase(None, "pass").is_err());
+        assert!(!s.vault_status().enabled);
+
+        other.execute_batch("ROLLBACK;").unwrap();
+        s.add_memory(&c.id, "Leo has a dog", "", false).unwrap();
+        s.delete_memory(&cat.id).unwrap();
+        s.set_passphrase(None, "pass").unwrap();
+        assert_eq!(s.list_memories(&c.id).unwrap()[0].text, "Leo has a dog");
+        drop(s);
+
+        // It all reached the file, not only the stand-in.
+        let mut s = Store::open(&path).unwrap();
+        assert!(!s.update_pending.get());
+        s.unlock("pass").unwrap();
+        let left = s.list_memories(&c.id).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "Leo has a dog");
+        drop((s, other));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_only_older_database_opens() {
+        let dir = std::env::temp_dir().join(format!("ember-test-{}", Uuid::new_v4()));
+        let path = from_0_3_0(&dir);
+        let writable = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        // Root ignores the permission and gets the update; everyone else gets the stand-in.
+        let s = Store::open(&path).unwrap();
+        let c = s.list_characters().unwrap().remove(0);
+        assert_eq!(s.list_memories(&c.id).unwrap().len(), 1);
+        drop(s);
+        std::fs::set_permissions(&path, writable).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_embers_can_update_the_same_database() {
+        let dir = std::env::temp_dir().join(format!("ember-test-{}", Uuid::new_v4()));
+        let path = from_0_3_0(&dir);
+        std::thread::scope(|t| {
+            for _ in 0..4 {
+                t.spawn(|| {
+                    let s = Store::open(&path).unwrap();
+                    let c = s.list_characters().unwrap().remove(0);
+                    assert_eq!(s.list_memories(&c.id).unwrap().len(), 1);
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
