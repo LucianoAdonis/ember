@@ -139,12 +139,13 @@ after it pick some, so it can run in parts; on a Mac it skips the one check of
 `HTTPTransport`'s stand-in). CI runs the tests on Linux and
 macOS, not the script.
 
-Not verified yet, because it needs a build for iOS and a real device:
+The app compiles for iOS with all of this (2026-12-27, Xcode 26.6). Not verified yet,
+because it needs a real device:
 
-- The Keychain (`ComputerKey`) and the screens: no test builds them.
-- `HTTPTransport`: built and tested on Linux only, over a hand-written stand-in for
-  `URLSession.bytes(for:)` (`Tests/Stubs/URLSessionBytes.swift`). It proves that the app's
-  code never opens a request on a closed session, not that Apple's API matches it.
+- The Keychain (`ComputerKey`) and the screens: no test runs them.
+- `HTTPTransport`: compiled against Apple's API, but only run on Linux, over a hand-written
+  stand-in for `URLSession.bytes(for:)` (`Tests/Stubs/URLSessionBytes.swift`). It proves
+  that the app's code never opens a request on a closed session, not how Apple's behaves.
 - Redirects: the tests call the delegate by hand. That URLSession finds it (its
   signature and selector) and that no request follows a real 3xx is unproven.
 - Cancelling: the tests prove the order of opening, cancelling and closing with a fake
@@ -208,4 +209,5 @@ shared with uploads from the Mac, so always pick one above the last.
 Each build has a package in `docs/testflight/<version>-<build>/`; start a new one from a
 copy of the last with `build` raised. Build 1 (0.1) went up on 2026-12-04: both memory
 entitlements survived App Store signing, and Apple marked it VALID and in beta testing
-the same morning.
+the same morning. Build 3 (from PR 6, `c01ca08`) is the first with models on your
+computer; its `notes.txt` lists what to try on an iPhone.
