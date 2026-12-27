@@ -81,7 +81,11 @@ export default function Studio({ id, draft, go }: { id?: string; draft?: Charact
   async function remove() {
     if (!c!.id) return go({ page: "characters" });
     if (!window.confirm(`Delete ${c!.name} and all their chats and memories?`)) return;
-    await api.deleteCharacter(c!.id);
+    try {
+      await api.deleteCharacter(c!.id);
+    } catch (e) {
+      return setError(errorText(e));
+    }
     go({ page: "characters" });
   }
 

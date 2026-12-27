@@ -1002,19 +1002,26 @@ fn spawn_summary(
     user_name: String,
 ) {
     tauri::async_runtime::spawn(async move {
-        let (previous, msgs) = {
+        let (before, msgs) = {
             let state = app.state::<AppState>();
             let store = state.store.lock().unwrap();
             let Ok(all) = store.list_messages(&chat_id) else {
                 return;
             };
-            let prev = store.get_summary(&chat_id).ok().flatten().map(|(_, t)| t);
-            (prev, all[from.min(all.len())..to.min(all.len())].to_vec())
+            let Ok(before) = store.get_summary(&chat_id) else {
+                return;
+            };
+            (before, all[from.min(all.len())..to.min(all.len())].to_vec())
         };
         if msgs.is_empty() {
             return;
         }
-        let req = prompt::summary_request(&character, previous.as_deref(), &msgs, &user_name);
+        let req = prompt::summary_request(
+            &character,
+            before.as_ref().map(|(_, t)| t.as_str()),
+            &msgs,
+            &user_name,
+        );
         let mut s = character.model.clone();
         s.temperature = 0.3;
         s.max_tokens = 500;
@@ -1025,11 +1032,12 @@ fn spawn_summary(
             return;
         }
         let state = app.state::<AppState>();
-        let _ = state
-            .store
-            .lock()
-            .unwrap()
-            .set_summary(&chat_id, to, text.trim());
+        let _ =
+            state
+                .store
+                .lock()
+                .unwrap()
+                .finish_summary(&chat_id, &before, from, &msgs, text.trim());
     });
 }
 

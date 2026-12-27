@@ -106,7 +106,7 @@ export default function MemoryPanel({ characterId, name, refreshKey }: { charact
                 aria-label="Forget"
                 title="Forget"
                 onClick={async () => {
-                  await api.deleteMemory(m.id);
+                  await api.deleteMemory(m.id).catch((e) => setError(errorText(e)));
                   load();
                 }}
               >

@@ -445,3 +445,219 @@ fn deleting_still_waits_for_another_write() {
     s.delete_message(&reply).unwrap();
     writer.join().unwrap();
 }
+
+/// Overwrites the second half of the page an index or table starts on.
+fn damage_half(path: &Path, name: &str) {
+    let raw = Connection::open(path).unwrap();
+    let (page, size): (usize, usize) = (
+        raw.query_row(
+            "SELECT rootpage FROM sqlite_master WHERE name = ?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap() as usize,
+        raw.query_row("PRAGMA page_size", [], |r| r.get::<_, i64>(0))
+            .unwrap() as usize,
+    );
+    drop(raw);
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[(page * size - size / 2)..page * size].fill(0x5a);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// What the tables hold, read without indexes.
+fn rows(path: &Path) -> Vec<i64> {
+    let raw = Connection::open(path).unwrap();
+    ["characters", "chats", "messages", "memories", "feedback"]
+        .iter()
+        .map(|t| {
+            raw.query_row(
+                &format!("SELECT COUNT(id || '') FROM {t} NOT INDEXED"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
+/// A damaged index can hide a row, so that deleting it removes nothing and SQLite reports success.
+#[test]
+fn a_deletion_that_missed_something_is_an_error_and_changes_nothing() {
+    type Delete = fn(&Store, &[String; 4]) -> ember_core::error::Result<()>;
+    let cases: [(&str, Delete); 9] = [
+        ("sqlite_autoindex_characters_1", |s, i| {
+            s.delete_character(&i[0])
+        }),
+        ("sqlite_autoindex_chats_1", |s, i| s.delete_chat(&i[1])),
+        ("sqlite_autoindex_chats_1", |s, i| {
+            s.delete_chat_and_ratings(&i[1])
+        }),
+        ("sqlite_autoindex_messages_1", |s, i| {
+            s.delete_message(&i[2])
+        }),
+        ("sqlite_autoindex_messages_1", |s, i| s.rewind_to(&i[2])),
+        ("sqlite_autoindex_memories_1", |s, i| s.delete_memory(&i[3])),
+        ("messages_chat", |s, i| s.delete_chat(&i[1])),
+        ("messages_chat", |s, i| s.rewind_to(&i[2])),
+        ("messages_chat", |s, i| s.delete_character(&i[0])),
+    ];
+    for (n, (index, delete)) in cases.into_iter().enumerate() {
+        let path = tmp();
+        let s = Store::open(&path).unwrap();
+        let mut all = Vec::new();
+        for _ in 0..8 {
+            let c = mia(&s);
+            let chat = s.create_chat(&c.id, "t", &Scenario::default()).unwrap();
+            let m = s.add_message(&chat.id, Role::User, "one").unwrap();
+            for _ in 0..4 {
+                s.add_message(&chat.id, Role::User, "more").unwrap();
+            }
+            let memory = s.add_memory(&c.id, "fact", "", false).unwrap();
+            all.push([c.id, chat.id, m.id, memory.id]);
+        }
+        drop(s);
+        damage_half(&path, index);
+        let before = rows(&path);
+        let s = Store::open(&path).unwrap();
+        let mut refused = 0;
+        for ids in &all {
+            let had = rows(&path);
+            match delete(&s, ids) {
+                Err(_) => {
+                    refused += 1;
+                    assert_eq!(
+                        rows(&path),
+                        had,
+                        "case {n}: a refused deletion changed something"
+                    );
+                }
+                Ok(()) => assert_ne!(rows(&path), had, "case {n}: nothing was deleted"),
+            }
+        }
+        assert!(refused > 0, "case {n}: {before:?}, the damage was not hit");
+    }
+}
+
+/// The check must not get in the way when some other chat's messages are the damaged ones.
+#[test]
+fn damage_in_another_chat_does_not_stop_a_deletion() {
+    let path = tmp();
+    let s = Store::open(&path).unwrap();
+    let c = mia(&s);
+    let long = "words ".repeat(300);
+    let chats: Vec<_> = (0..10)
+        .map(|_| {
+            let chat = s.create_chat(&c.id, "t", &Scenario::default()).unwrap();
+            for _ in 0..10 {
+                s.add_message(&chat.id, Role::User, &long).unwrap();
+            }
+            chat.id
+        })
+        .collect();
+    drop(s);
+    // The page that holds a message in the middle, found by its id.
+    let raw = Connection::open(&path).unwrap();
+    let id: String = raw
+        .query_row(
+            "SELECT id FROM messages WHERE chat_id = ?1 AND seq = (SELECT MAX(seq) FROM messages WHERE chat_id = ?1)",
+            [&chats[5]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let size: i64 = raw.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+    drop(raw);
+    let mut bytes = std::fs::read(&path).unwrap();
+    for page in bytes.chunks_mut(size as usize) {
+        // 13 marks a table page; the id is in an index page as well.
+        if page[0] == 13 && page.windows(id.len()).any(|w| w == id.as_bytes()) {
+            page.fill(0x5a);
+        }
+    }
+    std::fs::write(&path, bytes).unwrap();
+
+    let s = Store::open(&path).unwrap();
+    s.delete_chat(&chats[0]).unwrap();
+    s.delete_chat(&chats[9]).unwrap();
+    assert_eq!(s.list_chats(&c.id).unwrap().len(), 8);
+    assert!(s.list_messages(&chats[0]).unwrap().is_empty());
+}
+
+/// The model takes a while; what the user deletes meanwhile must not return in its summary.
+#[test]
+fn a_late_summary_does_not_bring_back_deleted_text() {
+    type Change = fn(&Store, &str, &[String]);
+    let changes: [(&str, Change, bool); 7] = [
+        ("nothing", |_, _, _| {}, true),
+        (
+            "a new message",
+            |s, chat, _| drop(s.add_message(chat, Role::User, "new").unwrap()),
+            true,
+        ),
+        (
+            "rewind past it",
+            |s, _, m| s.rewind_to(&m[5]).unwrap(),
+            true,
+        ),
+        ("rewind", |s, _, m| s.rewind_to(&m[1]).unwrap(), false),
+        (
+            "delete one",
+            |s, _, m| s.delete_message(&m[2]).unwrap(),
+            false,
+        ),
+        (
+            "edit one",
+            |s, _, m| drop(s.edit_message(&m[2], "changed").unwrap()),
+            false,
+        ),
+        (
+            "own summary",
+            |s, chat, _| s.set_summary(chat, 6, "mine").unwrap(),
+            false,
+        ),
+    ];
+    for vault in [false, true] {
+        for before in [None, Some((1, "earlier".to_string()))] {
+            for (what, change, kept) in changes {
+                let mut s = Store::in_memory().unwrap();
+                if vault {
+                    s.set_passphrase(None, "hunter22").unwrap();
+                }
+                let c = mia(&s);
+                let chat = s.create_chat(&c.id, "t", &Scenario::default()).unwrap().id;
+                let ids: Vec<String> = (0..6)
+                    .map(|i| {
+                        s.add_message(&chat, Role::User, &format!("text {i}"))
+                            .unwrap()
+                            .id
+                    })
+                    .collect();
+                if let Some((upto, text)) = &before {
+                    s.set_summary(&chat, *upto, text).unwrap();
+                }
+                let from = before.as_ref().map_or(0, |b| b.0);
+                let read = s.list_messages(&chat).unwrap()[from..4].to_vec();
+                change(&s, &chat, &ids);
+                let was = s.get_summary(&chat).unwrap();
+                let saved = s
+                    .finish_summary(&chat, &before, from, &read, "late")
+                    .unwrap();
+                assert_eq!(saved, kept, "{what}");
+                let now = s.get_summary(&chat).unwrap();
+                assert_eq!(
+                    now,
+                    if kept { Some((4, "late".into())) } else { was },
+                    "{what}"
+                );
+            }
+        }
+    }
+    // The whole chat is gone.
+    let s = Store::in_memory().unwrap();
+    let c = mia(&s);
+    let chat = s.create_chat(&c.id, "t", &Scenario::default()).unwrap().id;
+    s.add_message(&chat, Role::User, "text").unwrap();
+    let read = s.list_messages(&chat).unwrap();
+    s.delete_chat(&chat).unwrap();
+    assert!(!s.finish_summary(&chat, &None, 0, &read, "late").unwrap());
+}

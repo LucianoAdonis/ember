@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use rusqlite::{params, ErrorCode, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, ErrorCode, OptionalExtension, Params, Transaction, TransactionBehavior};
 use serde::Serialize;
 
 use super::{new_id, now, Store};
@@ -27,6 +27,10 @@ pub struct RatedInChat {
 
 const LIKED_EXAMPLES: usize = 8;
 const CLEAR_LOG_WAIT_MS: i64 = 100;
+
+fn damaged(e: &Error) -> bool {
+    matches!(e, Error::Db(e) if e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt))
+}
 
 fn ending(reply: &str) -> String {
     format!("{{{{char}}}}: {reply}")
@@ -52,6 +56,31 @@ impl Store {
         tx.commit()?;
         self.clear_log_soon();
         Ok(out)
+    }
+
+    /// Makes a deletion fail if rows it should have removed are still in the table. SQLite finds
+    /// rows through indexes, and with a damaged one it can miss them without an error, so this
+    /// reads the table itself. `rows` is a condition whose columns are written `+column`, which
+    /// keeps SQLite from using an index.
+    pub(super) fn really_gone(&self, table: &str, rows: &str, of: impl Params) -> Result<()> {
+        let left: bool = self.conn.query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table} NOT INDEXED WHERE {rows})"),
+            of,
+            |r| r.get(0),
+        )?;
+        if left {
+            return Err(Error::Invalid(
+                "Ember's data file is damaged, so this can't be deleted. Nothing was changed."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn chat_really_gone(&self, chat_id: &str) -> Result<()> {
+        self.really_gone("chats", "+id = ?1", [chat_id])?;
+        self.really_gone("messages", "+chat_id = ?1", [chat_id])?;
+        self.really_gone("summaries", "+chat_id = ?1", [chat_id])
     }
 
     /// Clears the log without keeping the user waiting: a program that reads the file for longer
@@ -103,24 +132,32 @@ impl Store {
         Ok(added?)
     }
 
+    /// A deletion that checks afterwards, with `really_gone`, that nothing was missed; `delete`
+    /// is told whether to. Damage elsewhere in the table can make the check itself fail, and must
+    /// not stop people from deleting what still can be deleted. SQLite gives up on a whole
+    /// transaction after it runs into damage, so then the deletion runs again without the check.
+    pub(super) fn deleting_checked<T>(&self, delete: impl Fn(bool) -> Result<T>) -> Result<T> {
+        match self.deleting(|| delete(true)) {
+            Err(e) if damaged(&e) => self.deleting(|| delete(false)),
+            other => other,
+        }
+    }
+
     /// Deletes messages `from_seq..=to_seq` of a chat with `delete`, first recording the chat of
-    /// their ratings. If the ratings are damaged, the messages are deleted without that: SQLite
-    /// gives up on a whole transaction after it runs into damage, so this takes a second one.
+    /// their ratings. If the ratings are damaged, the messages are deleted without that.
     pub(super) fn deleting_messages(
         &self,
         chat_id: &str,
         from_seq: i64,
         to_seq: i64,
-        delete: impl Fn() -> Result<()>,
+        delete: impl Fn(bool) -> Result<()>,
     ) -> Result<()> {
-        let done = self.deleting(|| {
+        let done = self.deleting_checked(|check| {
             self.keep_chat_of_ratings(chat_id, from_seq, to_seq)?;
-            delete()
+            delete(check)
         });
         match done {
-            Err(Error::Db(e)) if e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt) => {
-                self.deleting(delete)
-            }
+            Err(e) if damaged(&e) => self.deleting_checked(delete),
             other => other,
         }
     }
@@ -209,7 +246,7 @@ impl Store {
     /// examples to match.
     pub fn rate_reply(&self, message_id: &str, rating: i8, note: &str) -> Result<Character> {
         self.ensure_open()?;
-        self.deleting(|| {
+        self.deleting_checked(|check| {
             let (chat_id, index) = self.message_position(message_id)?;
             let character_id = self.get_chat(&chat_id)?.character_id;
             let messages = self.list_messages(&chat_id)?;
@@ -228,6 +265,9 @@ impl Store {
                 gone.push(self.unseal(before)?);
             }
             self.rate_message(&character_id, message_id, rating, note, reply)?;
+            if rating == 0 && check {
+                self.really_gone("feedback", "+message_id = ?1", [message_id])?;
+            }
             let mut c = self.get_character(&character_id)?;
             self.forget_examples(&mut c, &gone, message_id)?;
             if rating > 0 {
@@ -299,7 +339,7 @@ impl Store {
     /// Deletes a chat together with its rated replies and the voice examples made from them.
     pub fn delete_chat_and_ratings(&self, chat_id: &str) -> Result<()> {
         self.ensure_open()?;
-        self.deleting(|| {
+        self.deleting_checked(|check| {
             let chat = self.get_chat(chat_id)?;
             let from_chat = self.from_chat()?;
             let sealed: Vec<String> = {
@@ -319,6 +359,9 @@ impl Store {
             )?;
             self.conn
                 .execute("DELETE FROM chats WHERE id = ?1", [chat_id])?;
+            if check {
+                self.chat_really_gone(chat_id)?;
+            }
             if !replies.is_empty() {
                 let mut c = self.get_character(&chat.character_id)?;
                 self.forget_examples(&mut c, &replies, "")?;

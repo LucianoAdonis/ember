@@ -303,7 +303,11 @@ export default function ChatPage({
 
   async function rewind(m: Message) {
     if (!window.confirm("Delete this message and everything after it?")) return;
-    await api.rewindTo(m.id);
+    try {
+      await api.rewindTo(m.id);
+    } catch (e) {
+      return showError(e);
+    }
     setMessages(await api.listMessages(chatId!));
   }
 

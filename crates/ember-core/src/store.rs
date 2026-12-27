@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use chrono::Local;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
@@ -372,9 +372,20 @@ impl Store {
     }
 
     pub fn delete_character(&self, id: &str) -> Result<()> {
-        self.deleting(|| {
+        self.deleting_checked(|check| {
+            // Only for the check below, so a list that can't be read doesn't stop the deletion.
+            let chats = self.list_chat_ids(id).unwrap_or_default();
             self.conn
                 .execute("DELETE FROM characters WHERE id = ?1", [id])?;
+            if check {
+                self.really_gone("characters", "+id = ?1", [id])?;
+                for table in ["chats", "memories", "feedback"] {
+                    self.really_gone(table, "+character_id = ?1", [id])?;
+                }
+                for chat in &chats {
+                    self.chat_really_gone(chat)?;
+                }
+            }
             self.clean_defaults()
         })
     }
@@ -462,9 +473,21 @@ impl Store {
         Ok(())
     }
 
+    /// Read without an index, so a damaged one can't hide a chat.
+    fn list_chat_ids(&self, character_id: &str) -> Result<Vec<String>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT id FROM chats NOT INDEXED WHERE +character_id = ?1")?;
+        let ids = st.query_map([character_id], |r| r.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn delete_chat(&self, id: &str) -> Result<()> {
-        self.deleting_messages(id, i64::MIN, i64::MAX, || {
+        self.deleting_messages(id, i64::MIN, i64::MAX, |check| {
             self.conn.execute("DELETE FROM chats WHERE id = ?1", [id])?;
+            if check {
+                self.chat_really_gone(id)?;
+            }
             Ok(())
         })
     }
@@ -600,11 +623,14 @@ impl Store {
             )
             .optional()?;
         let Some((chat_id, seq)) = at else {
-            return Ok(());
+            return self.really_gone("messages", "+id = ?1", [id]);
         };
-        self.deleting_messages(&chat_id, seq, seq, || {
+        self.deleting_messages(&chat_id, seq, seq, |check| {
             self.conn
                 .execute("DELETE FROM messages WHERE id = ?1", [id])?;
+            if check {
+                self.really_gone("messages", "+id = ?1", [id])?;
+            }
             Ok(())
         })
     }
@@ -620,11 +646,18 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("message {id}")))?;
-        self.deleting_messages(&chat_id, seq, i64::MAX, || {
+        self.deleting_messages(&chat_id, seq, i64::MAX, |check| {
             self.conn.execute(
                 "DELETE FROM messages WHERE chat_id = ?1 AND seq >= ?2",
                 params![chat_id, seq],
             )?;
+            if check {
+                self.really_gone(
+                    "messages",
+                    "+chat_id = ?1 AND +seq >= ?2",
+                    params![chat_id, seq],
+                )?;
+            }
             // A summary that covered rewound messages is no longer true.
             let remaining: i64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM messages WHERE chat_id = ?1",
@@ -708,6 +741,32 @@ impl Store {
         Ok(())
     }
 
+    /// Saves a summary the model wrote of messages `from..from + read.len()`, on top of the
+    /// summary there was `before`. False, and nothing saved, if either changed meanwhile: the
+    /// summary would bring back text that was deleted or edited.
+    pub fn finish_summary(
+        &self,
+        chat_id: &str,
+        before: &Option<(usize, String)>,
+        from: usize,
+        read: &[Message],
+        text: &str,
+    ) -> Result<bool> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let now = self.list_messages(chat_id)?;
+        let same = now.get(from..from + read.len()).is_some_and(|now| {
+            now.iter()
+                .zip(read)
+                .all(|(a, b)| a.id == b.id && a.text() == b.text())
+        });
+        if !same || self.get_summary(chat_id)? != *before {
+            return Ok(false);
+        }
+        self.set_summary(chat_id, from + read.len(), text)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     // ---- memories ----
 
     pub fn list_memories(&self, character_id: &str) -> Result<Vec<Memory>> {
@@ -779,9 +838,12 @@ impl Store {
     }
 
     pub fn delete_memory(&self, id: &str) -> Result<()> {
-        self.deleting(|| {
+        self.deleting_checked(|check| {
             self.conn
                 .execute("DELETE FROM memories WHERE id = ?1", [id])?;
+            if check {
+                self.really_gone("memories", "+id = ?1", [id])?;
+            }
             Ok(())
         })
     }
