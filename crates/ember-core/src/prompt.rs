@@ -1,8 +1,8 @@
 //! Turns a character sheet, scenario, memories and history into chat messages.
 
-use chrono::{DateTime, Local, Timelike};
+use chrono::{DateTime, Local, NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::character::{Character, Explicitness, LoreEntry, TextingStyle};
 use crate::chat::{Memory, Message, Role, Scenario, UserProfile};
@@ -559,16 +559,57 @@ pub fn suggestions_request(c: &Character, recent: &[ChatMessage]) -> Vec<ChatMes
     ]
 }
 
+/// One exchange as the reflection sees it. The worked examples and the real one share this
+/// layout, so the model only has to continue the pattern.
+struct Exchange<'a> {
+    known: &'a str,
+    affection: u8,
+    trust: u8,
+    mood: &'a str,
+    today: NaiveDate,
+    said: &'a str,
+    reply: &'a str,
+}
+
+impl Exchange<'_> {
+    fn render(&self, user: &str, name: &str) -> String {
+        let day = |d: NaiveDate| d.format("%A, %-d %B %Y").to_string();
+        let tomorrow = self.today.succ_opt().unwrap_or(self.today);
+        // Without the note on the reply, small models file the character's tastes under the user.
+        format!(
+            "Known facts:\n{}{name}: affection {}, trust {}, mood {}. Today is {}; tomorrow is {}.\n\n\
+             {user} said: {}\n{name} replied (about {name}, not {user}): {}",
+            self.known,
+            self.affection,
+            self.trust,
+            self.mood,
+            day(self.today),
+            day(tomorrow),
+            self.said,
+            self.reply,
+        )
+    }
+}
+
 /// Asks the model to update affection, trust and mood, and to note lasting facts.
 /// `known` are the memories most related to this exchange, numbered, so the model can
 /// correct or retire one instead of adding a contradicting duplicate.
+///
+/// The examples are earlier turns, not part of the instructions: a 4B model shown an empty
+/// shape answers with the empty shape, and one shown a filled shape copies its numbers.
+/// `examples/reflection_eval.rs` checks the wording against a real model.
 pub fn reflection_request(
     c: &Character,
+    user_name: &str,
     user_text: &str,
     reply: &str,
     known: &[Memory],
 ) -> Vec<ChatMessage> {
-    let r = &c.relationship;
+    let name = c.name.as_str();
+    let user = match user_name.trim() {
+        "" => "The user",
+        n => n,
+    };
     let mut known_text = String::new();
     for (i, m) in known.iter().enumerate() {
         known_text.push_str(&format!("{}. {}\n", i + 1, m.text));
@@ -576,35 +617,86 @@ pub fn reflection_request(
     if known_text.is_empty() {
         known_text = "(none)\n".into();
     }
-    // The shape shows empty lists: small models copy example values as if they were answers.
-    vec![
-        ChatMessage::new(
-            "system",
-            format!(
-                "You track the inner state of {name} in a story. Current affection {a}/100, trust {t}/100, mood \"{m}\". \
-                 Related things already remembered:\n{known_text}\
-                 Read the latest exchange and answer with JSON only, in this shape: \
-                 {{\"affection\":{a},\"trust\":{t},\"mood\":\"one or two words\",\"memories\":[],\"update\":[],\"forget\":[]}}. \
-                 Small everyday exchanges move affection and trust by 0-2; only meaningful moments move them more, at most 4. \
-                 memories: new lasting facts the user stated about themselves or the relationship, each as \
-                 {{\"text\":\"...\",\"category\":\"about you|relationship|events|preferences|promises\"}}. \
-                 Leave it empty unless something new and lasting was said; never repeat a remembered fact, and never \
-                 turn a guess, a joke or a question into a fact. \
-                 Each fact must make sense on its own: name the person or thing instead of \"he\" or \"it\". \
-                 Write facts in the language the user writes in. \
-                 update: when the exchange changes a remembered fact (a new job, a move, a breakup), \
-                 {{\"number\": its number above, \"text\":\"the corrected fact\"}}. \
-                 forget: numbers of facts the exchange says are no longer true, when nothing replaces them. \
-                 Write dates as dates (\"on 14 March\"), never as \"tomorrow\" or \"next week\". Today is {today}.",
-                name = c.name,
-                a = r.affection,
-                t = r.trust,
-                m = r.mood,
-                today = Local::now().format("%A, %-d %B %Y"),
-            ),
+    let example = |known: &str, mood: &str, said: &str, reply: &str, answer: Value| {
+        let exchange = Exchange {
+            known,
+            affection: 50,
+            trust: 50,
+            mood,
+            today: NaiveDate::from_ymd_opt(2026, 3, 3).unwrap_or_default(),
+            said,
+            reply,
+        };
+        [
+            ChatMessage::new("user", exchange.render(user, name)),
+            ChatMessage::new("assistant", answer.to_string()),
+        ]
+    };
+    let mut out = vec![ChatMessage::new(
+        "system",
+        format!(
+            "After each exchange in a story, you note what {user} revealed about themself and how \
+             {name}, the character, feels now. Answer with JSON only.\n\
+             \"memories\": new lasting facts from {user}'s own words: their life, people, plans, tastes, \
+             health, dates, promises. Each has \"text\" and \"category\" (about you, relationship, events, \
+             preferences or promises). Usually there are none: small talk, jokes, questions, and whatever \
+             {name} says about themself are not facts about {user}.\n\
+             \"update\": known facts that changed, each with its \"number\" and the new \"text\". \
+             \"forget\": numbers of known facts that are over. Never list a known fact again in \"memories\".\n\
+             \"affection\" and \"trust\" (0-100) move by 0-2 in everyday exchanges and by at most 4 in \
+             meaningful ones. \"mood\" is one or two words for how {name} feels.\n\
+             Every fact makes sense on its own: use names, not \"he\" or \"it\", and real dates, not \
+             \"tomorrow\". Write facts in the language {user} writes in.",
         ),
-        ChatMessage::new("user", format!("User: {user_text}\n{}: {reply}", c.name)),
-    ]
+    )];
+    out.extend(example(
+        &format!("1. {user} drives an old van\n2. {user} rents a room from Olga\n"),
+        "calm",
+        "I sold the van, I ride a bike now. And I left Olga's place! My cousin Ivo carried everything.",
+        "Look at you, starting fresh!",
+        json!({
+            "memories": [{"text": format!("{user} has a cousin named Ivo"), "category": "about you"}],
+            "update": [{"number": 1, "text": format!("{user} sold the van and rides a bike")}],
+            "forget": [2], "affection": 51, "trust": 51, "mood": "proud",
+        }),
+    ));
+    out.extend(example(
+        &format!("1. {user} rides a bike\n"),
+        "proud",
+        "lol ok. what music do you like? should I learn to dance?",
+        "Yes! I love old boleros, my aunt Vera used to sing them.",
+        json!({
+            "memories": [], "update": [], "forget": [],
+            "affection": 51, "trust": 50, "mood": "wistful",
+        }),
+    ));
+    out.extend(example(
+        "(none)\n",
+        "wistful",
+        "El viernes empiezo un curso de cocina",
+        "¡Qué rico!",
+        json!({
+            "memories": [{
+                "text": format!("{user} empieza un curso de cocina el 6 de marzo de 2026"),
+                "category": "events",
+            }],
+            "update": [], "forget": [], "affection": 51, "trust": 50, "mood": "happy",
+        }),
+    ));
+    out.push(ChatMessage::new(
+        "user",
+        Exchange {
+            known: &known_text,
+            affection: c.relationship.affection,
+            trust: c.relationship.trust,
+            mood: &c.relationship.mood,
+            today: Local::now().date_naive(),
+            said: user_text,
+            reply,
+        }
+        .render(user, name),
+    ));
+    out
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -646,6 +738,32 @@ impl Reflection {
             .filter(|n| *n >= 1 && *n <= known)
             .map(|n| n - 1)
             .collect()
+    }
+
+    /// Drops noted facts that are only about the character ("Mia likes sad films"). Small models
+    /// note those however plainly they're told not to. Her words stay in the chat, where recall
+    /// finds them. What she promised, and anything that names the user, is kept.
+    pub fn drop_facts_about(&mut self, character: &str, user: &str) {
+        let user = user.trim().to_lowercase();
+        let full = character.trim().to_lowercase();
+        let first = full.split_whitespace().next().unwrap_or("").to_string();
+        let starts_with = |text: &str, name: &str| {
+            !name.is_empty()
+                && text
+                    .strip_prefix(name)
+                    .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+        };
+        self.memories.retain(|m| {
+            let text = m.get("text").unwrap_or(m).as_str().unwrap_or("");
+            let text = text.trim().to_lowercase();
+            let category = m.get("category").and_then(Value::as_str).unwrap_or("");
+            let shared = matches!(
+                category.trim().to_lowercase().as_str(),
+                "relationship" | "promises"
+            );
+            let names_user = (!user.is_empty() && text.contains(&user)) || text.contains("user");
+            shared || names_user || !(starts_with(&text, &full) || starts_with(&text, &first))
+        });
     }
 
     /// (text, category) pairs from whatever shape the model used.
@@ -832,6 +950,73 @@ mod tests {
         c.lore[0].keys = vec!["elf".into()];
         assert_eq!(active_lore(&c, "she did it herself").len(), 1);
         assert_eq!(active_lore(&c, "the elves and the Elf").len(), 2);
+    }
+
+    #[test]
+    fn reflection_request_follows_its_examples() {
+        let mut c = Character {
+            name: "Mia".into(),
+            age: 26,
+            ..Default::default()
+        };
+        c.relationship.affection = 73;
+        let known = [Memory {
+            text: "Leo has a cat".into(),
+            ..Default::default()
+        }];
+        let r = reflection_request(&c, "Leo", "hi", "hello", &known);
+        // Strict chat templates need the roles to take turns after the system message.
+        assert_eq!(r[0].role, "system");
+        for (i, m) in r[1..].iter().enumerate() {
+            assert_eq!(m.role, if i % 2 == 0 { "user" } else { "assistant" });
+        }
+        let last = r.last().unwrap();
+        assert_eq!(last.role, "user");
+        assert!(last.content.contains("1. Leo has a cat\n"));
+        assert!(last.content.contains("affection 73"));
+        assert!(last
+            .content
+            .contains("Leo said: hi\nMia replied (about Mia, not Leo): hello"));
+        // The example answers are ones Ember itself can read.
+        for m in r.iter().filter(|m| m.role == "assistant") {
+            let v = extract_json(&m.content).unwrap();
+            let a: Reflection = serde_json::from_value(v).unwrap();
+            assert!(a.memory_items().len() <= 1 && a.updates(2).len() <= 1);
+        }
+        // A profile without a name still reads as a sentence.
+        let r = reflection_request(&c, " ", "hi", "hello", &[]);
+        assert!(r.last().unwrap().content.contains("The user said: hi"));
+        assert!(r
+            .last()
+            .unwrap()
+            .content
+            .starts_with("Known facts:\n(none)\n"));
+    }
+
+    #[test]
+    fn facts_about_the_character_are_dropped() {
+        let mut r: Reflection = serde_json::from_str(
+            r#"{"memories":[
+                {"text":"Mia has two brothers","category":"about you"},
+                "Mia's favourite season is autumn",
+                {"text":"Mia promised to bake a cake","category":"promises"},
+                {"text":"Mia and Leo met in Porto","category":"events"},
+                {"text":"Miami is where the office is","category":"events"},
+                {"text":"Leo has two brothers","category":"about you"},
+                {"category":"about you"}]}"#,
+        )
+        .unwrap();
+        r.drop_facts_about("Mia Rossi", "Leo");
+        let left: Vec<String> = r.memory_items().into_iter().map(|(t, _)| t).collect();
+        assert_eq!(
+            left,
+            [
+                "Mia promised to bake a cake",
+                "Mia and Leo met in Porto",
+                "Miami is where the office is",
+                "Leo has two brothers"
+            ]
+        );
     }
 
     #[test]

@@ -972,9 +972,12 @@ impl Store {
                 retire(&known[i].id)?;
             }
         }
+        // Includes the facts just retired: models like to repeat the old version as a "new" fact
+        // next to its correction, which would bring it straight back.
         let mut have: Vec<String> = self
             .list_memories(character_id)?
             .into_iter()
+            .chain(known.iter().cloned())
             .map(|m| m.text)
             .collect();
         for (text, category) in r.memory_items().into_iter().take(3) {
@@ -1176,6 +1179,28 @@ mod tests {
             .unwrap();
         s.rewind_to(&m1.id).unwrap();
         assert_eq!(s.list_memories(&c.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_corrected_fact_does_not_come_back_as_new() {
+        let s = Store::in_memory().unwrap();
+        let c = mia(&s);
+        let chat = s.create_chat(&c.id, "t", &Scenario::default()).unwrap();
+        let m = s
+            .add_message(&chat.id, Role::User, "Sam and I broke up")
+            .unwrap();
+        let known = s
+            .add_memory(&c.id, "Leo is dating Sam", "relationship", false)
+            .unwrap();
+        // What qwen3:4b answered.
+        let r = reflect(
+            r#"{"memories":[{"text":"Leo is dating Sam","category":"relationship"}],
+                "update":[{"number":1,"text":"Leo is no longer dating Sam"}]}"#,
+        );
+        s.apply_reflection(&c.id, &m.id, &[known], &r).unwrap();
+        let left = s.list_memories(&c.id).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "Leo is no longer dating Sam");
     }
 
     #[test]

@@ -11,8 +11,8 @@
 - **See it:** a panel in the chat shows what went into the latest reply. The studio has a choice between more recent
   chat and more memories.
 - **Safer:** corrected facts move to "No longer true" instead of being overwritten; pinned memories are never changed
-  for you; rewinding a chat undoes what was learned from it; branches keep the story so far; memories are written in
-  the language you chat in.
+  for you; rewinding a chat undoes what was learned from it; branches keep the story so far.
+- **What she notes:** small local models keep to what you said about yourself, instead of also noting her own lines.
 
 ## 0.3.0
 

@@ -931,18 +931,20 @@ fn spawn_reflection(app: AppHandle, p: Prepared, user_text: String, reply: Strin
                 .cloned()
                 .collect()
         };
-        let req = prompt::reflection_request(&p.character, &user_text, &reply, &known);
+        let req =
+            prompt::reflection_request(&p.character, &p.user_name, &user_text, &reply, &known);
         let mut s = p.character.model.clone();
         s.temperature = 0.2;
         s.max_tokens = 350;
         let Ok(text) = engine::chat_once(&p.engine, &req, &s).await else {
             return;
         };
-        let Some(r) =
+        let Some(mut r) =
             prompt::extract_json(&text).and_then(|v| serde_json::from_value::<Reflection>(v).ok())
         else {
             return;
         };
+        r.drop_facts_about(&p.character.name, &p.user_name);
         let state = app.state::<AppState>();
         let applied =
             state
