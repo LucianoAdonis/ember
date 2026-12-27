@@ -5,6 +5,7 @@ use ember_core::card::{self, Imported};
 use ember_core::character::Character;
 use ember_core::chat::{Chat, Feedback, Memory, Message, Role, Scenario, UserProfile};
 use ember_core::engine::{self, EngineConfig};
+use ember_core::place::{self, Destination};
 use ember_core::prompt::{self, ChatMessage, PromptInput, Reflection};
 use ember_core::sheet;
 use ember_core::store::VaultStatus;
@@ -111,6 +112,26 @@ pub async fn vault_disable(state: State<'_, AppState>, passphrase: String) -> Cm
         .map_err(err)
 }
 
+// ---- your data ----
+
+#[tauri::command]
+pub async fn export_everything(state: State<'_, AppState>) -> CmdResult<String> {
+    let all = state
+        .store
+        .lock()
+        .unwrap()
+        .export_everything()
+        .map_err(err)?;
+    serde_json::to_string_pretty(&all).map_err(err)
+}
+
+#[tauri::command]
+pub async fn erase_everything(state: State<'_, AppState>) -> CmdResult<()> {
+    // A reply still being written has nowhere to go any more.
+    state.cancel.store(true, Ordering::SeqCst);
+    state.store.lock().unwrap().erase_everything().map_err(err)
+}
+
 // ---- settings ----
 
 fn settings(state: &AppState) -> AppSettings {
@@ -202,6 +223,28 @@ pub fn save_engines(state: State<AppState>, value: Vec<EngineConfig>) -> CmdResu
 #[tauri::command]
 pub async fn engine_models(value: EngineConfig) -> CmdResult<Vec<String>> {
     engine::list_models(&value).await.map_err(err)
+}
+
+/// Where messages go for these engine settings, for the engine list.
+#[tauri::command]
+pub fn engine_destination(value: EngineConfig) -> Destination {
+    place::destination(&value, "")
+}
+
+/// Where messages to this character go right now.
+#[tauri::command]
+pub fn character_destination(
+    state: State<AppState>,
+    character_id: String,
+) -> CmdResult<Destination> {
+    let c = state
+        .store
+        .lock()
+        .unwrap()
+        .get_character(&character_id)
+        .map_err(err)?;
+    let engine = engine_for(&state, &c)?;
+    Ok(place::destination(&engine, &c.model.model))
 }
 
 fn engine_for(state: &AppState, c: &Character) -> CmdResult<EngineConfig> {
@@ -462,8 +505,19 @@ pub fn update_chat(
 }
 
 #[tauri::command]
-pub fn delete_chat(state: State<AppState>, id: String) -> CmdResult<()> {
-    state.store.lock().unwrap().delete_chat(&id).map_err(err)
+pub fn delete_chat(state: State<AppState>, id: String, ratings: bool) -> CmdResult<()> {
+    let store = state.store.lock().unwrap();
+    if ratings {
+        store.delete_chat_and_ratings(&id).map_err(err)
+    } else {
+        store.delete_chat(&id).map_err(err)
+    }
+}
+
+/// How many rated replies would outlive this chat.
+#[tauri::command]
+pub fn rated_in_chat(state: State<AppState>, id: String) -> CmdResult<usize> {
+    state.store.lock().unwrap().rated_in_chat(&id).map_err(err)
 }
 
 #[tauri::command]

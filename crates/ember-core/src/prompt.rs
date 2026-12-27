@@ -398,6 +398,15 @@ fn part_of_day(now: &DateTime<Local>) -> &'static str {
     }
 }
 
+/// Leaving is always easy, however clingy the character is.
+fn goodbye_rule(user: &str) -> String {
+    format!(
+        "When {user} says goodbye or has to go, be glad for them and let them go. Say one short, warm goodbye in your own \
+         voice that fits what they are off to do, then stop. No questions, no sadness, no guilt, no reasons to stay. \
+         Never blame them for time away.\n"
+    )
+}
+
 fn gap_text(now: DateTime<Local>, last: Option<DateTime<Local>>) -> Option<String> {
     let mins = (now - last?).num_minutes();
     Some(match mins {
@@ -671,6 +680,9 @@ pub fn system_prompt(input: &PromptInput) -> String {
         s.push_str(&format!("Always write in {}.\n", sp.language));
     }
 
+    s.push_str("\n## Goodbyes\n");
+    s.push_str(&goodbye_rule(&user_name));
+
     let content = &c.content;
     s.push_str("\n## Content\n");
     s.push_str(match content.explicitness {
@@ -714,6 +726,10 @@ pub fn system_prompt(input: &PromptInput) -> String {
     s
 }
 
+/// The goodbye rule again, right before every reply: small models forget it in a long prompt.
+pub const LET_GO: &str =
+    "If they are leaving, wish them well and let them go; never ask them to stay.";
+
 /// The short note repeated right before every reply to keep the character steady.
 pub fn reminder(c: &Character) -> Option<String> {
     let mut parts = Vec::new();
@@ -734,6 +750,7 @@ pub fn reminder(c: &Character) -> Option<String> {
             c.age.max(18)
         ));
     }
+    parts.push(LET_GO.to_string());
     if !c.consistency.reminder.trim().is_empty() {
         parts.push(c.consistency.reminder.trim().to_string());
     }

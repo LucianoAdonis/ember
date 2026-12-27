@@ -3,9 +3,11 @@ import ReactMarkdown from "react-markdown";
 import type { View } from "../App";
 import Avatar from "../components/Avatar";
 import ScenarioPicker from "../components/ScenarioPicker";
+import DeleteChat from "../components/DeleteChat";
+import DestinationLabel from "../components/DestinationLabel";
 import MemoryPanel from "../components/MemoryPanel";
 import { api, errorText, onCharacterUpdated } from "../lib/api";
-import type { AppSettings, Character, Chat, Message, Role, Scenario } from "../lib/types";
+import type { AppSettings, Character, Chat, Destination, Message, Role, Scenario } from "../lib/types";
 
 type Mode = "user" | "direction" | "narrator";
 const MODE_LABEL: Record<Mode, string> = { user: "Say", direction: "Direct", narrator: "Narrate" };
@@ -56,6 +58,8 @@ export default function ChatPage({
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [error, setError] = useState("");
   const [picking, setPicking] = useState(false);
+  const [deleting, setDeleting] = useState<{ id: string; rated: number } | null>(null);
+  const [destination, setDestination] = useState<Destination | null>(null);
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -66,6 +70,7 @@ export default function ChatPage({
 
   const loadCharacter = useCallback(() => {
     api.getCharacter(characterId).then(setCharacter);
+    api.characterDestination(characterId).then(setDestination).catch(() => setDestination(null));
     setMemoryTick((t) => t + 1);
     api
       .listFeedback(characterId)
@@ -308,9 +313,18 @@ export default function ChatPage({
     setChatId(c.id);
   }
 
-  async function removeChat(id: string) {
-    if (!window.confirm("Delete this chat?")) return;
-    await api.deleteChat(id);
+  async function askRemoveChat(id: string) {
+    setDeleting({ id, rated: await api.ratedInChat(id).catch(() => 0) });
+  }
+
+  async function removeChat(id: string, ratings: boolean) {
+    setDeleting(null);
+    try {
+      await api.deleteChat(id, ratings);
+    } catch (e) {
+      return showError(e);
+    }
+    if (ratings) loadCharacter();
     const rest = chats.filter((c) => c.id !== id);
     setChats(rest);
     setChatId(rest[0]?.id);
@@ -366,7 +380,7 @@ export default function ChatPage({
           {chats.map((c) => (
             <div key={c.id} className={`chat-item ${c.id === chatId ? "active" : ""}`} onClick={() => setChatId(c.id)}>
               <span>{c.title || "Untitled"}</span>
-              <button className="ghost x" onClick={(e) => (e.stopPropagation(), removeChat(c.id))} aria-label="Delete chat">
+              <button className="ghost x" onClick={(e) => (e.stopPropagation(), askRemoveChat(c.id))} aria-label="Delete chat">
                 ×
               </button>
             </div>
@@ -459,6 +473,7 @@ export default function ChatPage({
           </div>
         )}
 
+        <DestinationLabel d={destination} />
         <Composer
           chatId={chatId}
           mode={mode}
@@ -483,6 +498,14 @@ export default function ChatPage({
         <MemoryPanel characterId={characterId} name={character.name.split(" ")[0]} refreshKey={memoryTick} />
       </aside>
 
+      {deleting && (
+        <DeleteChat
+          name={character.name.split(" ")[0]}
+          rated={deleting.rated}
+          onDelete={(ratings) => removeChat(deleting.id, ratings)}
+          onCancel={() => setDeleting(null)}
+        />
+      )}
       {picking && (
         <ScenarioPicker
           character={character}

@@ -251,6 +251,9 @@ code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-si
 .msg-tools button.rated { color: var(--accent-2); }
 .note-row { display: flex; gap: 6px; align-items: center; min-width: 380px; }
 .note-row input { font-size: 13px; padding: 5px 8px; }
+.destination { padding: 6px 20px 0; font-size: 12px; color: var(--muted); }
+.destination.network, .destination.internet { color: #8fb0ff; }
+[data-theme="light"] .destination.network, [data-theme="light"] .destination.internet { color: #2f5fc4; }
 .badge.cloud { background: rgba(95, 140, 255, 0.15); color: #8fb0ff; }
 .memory-panel { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .memory-panel .search { padding: 5px 8px; font-size: 13px; }

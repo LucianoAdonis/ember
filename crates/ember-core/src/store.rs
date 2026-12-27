@@ -17,6 +17,8 @@ use crate::chat::{Chat, Feedback, Memory, Message, Role, Scenario};
 use crate::error::{Error, Result};
 use crate::vault::{self, VaultKey};
 
+mod data;
+
 pub struct Store {
     conn: Connection,
     key: Option<VaultKey>,

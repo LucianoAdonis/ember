@@ -4,6 +4,7 @@ import type {
   AppSettings,
   Character,
   Chat,
+  Destination,
   EngineConfig,
   Feedback,
   Memory,
@@ -44,6 +45,8 @@ export const api = {
   vaultSetPassphrase: (current: string | null, passphrase: string) =>
     call<void>("vault_set_passphrase", { current, passphrase }),
   vaultDisable: (passphrase: string) => call<void>("vault_disable", { passphrase }),
+  exportEverything: () => call<string>("export_everything"),
+  eraseEverything: () => call<void>("erase_everything"),
 
   getSettings: () => call<AppSettings>("get_settings"),
   saveSettings: (value: AppSettings) => call<void>("save_settings", { value }),
@@ -54,6 +57,8 @@ export const api = {
   saveEngines: (value: EngineConfig[]) => call<void>("save_engines", { value }),
   enginePresets: () => call<EngineConfig[]>("engine_presets"),
   cloudPresets: () => call<EngineConfig[]>("cloud_presets"),
+  engineDestination: (value: EngineConfig) => call<Destination>("engine_destination", { value }),
+  characterDestination: (characterId: string) => call<Destination>("character_destination", { characterId }),
   engineModels: (value: EngineConfig) => call<string[]>("engine_models", { value }),
 
   listCharacters: () => call<Character[]>("list_characters"),
@@ -75,7 +80,8 @@ export const api = {
     call<Chat>("create_chat", { characterId, title, scenario, greeting }),
   updateChat: (id: string, title: string, scenario: Scenario) =>
     call<void>("update_chat", { id, title, scenario }),
-  deleteChat: (id: string) => call<void>("delete_chat", { id }),
+  deleteChat: (id: string, ratings: boolean) => call<void>("delete_chat", { id, ratings }),
+  ratedInChat: (id: string) => call<number>("rated_in_chat", { id }),
 
   listMessages: (chatId: string) => call<Message[]>("list_messages", { chatId }),
   editMessage: (id: string, text: string) => call<Message>("edit_message", { id, text }),

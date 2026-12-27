@@ -1,4 +1,17 @@
 /* Ember landing page. Colors follow the app (src/styles.css): warm charcoal, ember orange. */
+/* Fonts are served from here, so visiting the page contacts no one else. Licenses are in fonts/. */
+@font-face {
+  font-family: "Fraunces";
+  src: url("fonts/fraunces-latin-opsz-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Inter";
+  src: url("fonts/inter-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+}
 :root {
   --bg: #faf6f3;
   --bg-alt: #f3ece8;

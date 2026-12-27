@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Area, Select, Slider, Text } from "../components/Fields";
 import { api, errorText } from "../lib/api";
 import Updates from "../components/Updates";
+import YourData from "../components/YourData";
 import type { AppSettings, UserProfile, VaultStatus } from "../lib/types";
 
 export default function Settings({
@@ -85,6 +86,8 @@ export default function Settings({
       </label>
 
       <Vault vault={vault} onVault={onVault} />
+
+      <YourData vaultOn={vault.enabled} />
 
       <h3 className="section">Defaults for new companions</h3>
       <p className="muted small">

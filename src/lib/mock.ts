@@ -5,6 +5,7 @@ import type {
   AppSettings,
   Character,
   Chat,
+  Destination,
   EngineConfig,
   Feedback,
   Memory,
@@ -12,6 +13,7 @@ import type {
   Role,
   StreamEvent,
 } from "./types";
+import { CLOUD_KINDS } from "./types";
 import { blankCharacter } from "./defaults";
 
 let n = 0;
@@ -96,6 +98,12 @@ async function stream(cb: (e: StreamEvent) => void, text: string) {
 
 type Args = Record<string, any>;
 
+/** Rough stand-in for ember-core's place.rs, enough for the demo's own engines. */
+const mockDestination = (e: EngineConfig): Destination => {
+  const local = !CLOUD_KINDS.includes(e.kind) && /\/\/(127\.|localhost)/.test(e.baseUrl);
+  return { place: local ? "thisComputer" : "internet", name: e.name, host: e.baseUrl.replace(/^\w+:\/\//, "").replace(/[:/].*$/, "") };
+};
+
 export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
   const r = (v: unknown) => v as T;
   if (vault.enabled && !vault.unlocked && !["vault_status", "vault_unlock", "get_settings"].includes(cmd)) throw "The vault is locked.";
@@ -113,6 +121,18 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
       { id: "bedrock", name: "Amazon Bedrock (Claude)", kind: "bedrock", baseUrl: "", apiKey: "", defaultModel: "anthropic.claude-opus-5-5", region: "us-east-1" },
       { id: "openrouter", name: "OpenRouter", kind: "openAiCloud", baseUrl: "https://openrouter.ai/api/v1", apiKey: "", defaultModel: "", region: "" },
     ]);
+    case "export_everything": return r(JSON.stringify({ app: "Ember", format: 1, data: { characters, chats, messages, memories, feedback } }, null, 2));
+    case "erase_everything":
+      for (const list of [characters, chats, messages, memories, feedback]) list.length = 0;
+      vault = { enabled: false, unlocked: true, pass: "" };
+      settings = { ...settings, adultConfirmed: false };
+      return r(undefined);
+    case "engine_destination": return r(mockDestination(a.value));
+    case "character_destination": {
+      const c = characters.find((x) => x.id === a.characterId);
+      return r(mockDestination(engines.find((e) => e.id === (c?.model.engineId || settings.defaultEngineId)) ?? engines[0]));
+    }
+    case "rated_in_chat": return r(feedback.filter((f) => messages.some((m) => m.id === f.messageId && m.chatId === a.id)).length);
     case "save_character_defaults": defaults = a.value; return r(undefined);
     case "generate_character": {
       await new Promise((res) => setTimeout(res, 800));
@@ -184,7 +204,11 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
       return r(chat);
     }
     case "update_chat": { const c = chats.find((x) => x.id === a.id); if (c) { c.title = a.title; c.scenario = a.scenario; } return r(undefined); }
-    case "delete_chat": chats.splice(chats.findIndex((c) => c.id === a.id), 1); return r(undefined);
+    case "delete_chat":
+      if (a.ratings) {
+        for (const f of feedback.filter((x) => messages.some((m) => m.id === x.messageId && m.chatId === a.id))) feedback.splice(feedback.indexOf(f), 1);
+      }
+      chats.splice(chats.findIndex((c) => c.id === a.id), 1); return r(undefined);
     case "list_messages": return r(messages.filter((m) => m.chatId === a.chatId).map((m) => structuredClone(m)));
     case "edit_message": { const m = messages.find((x) => x.id === a.id)!; m.variants[m.active] = a.text; return r(structuredClone(m)); }
     case "delete_message": messages.splice(messages.findIndex((m) => m.id === a.id), 1); return r(undefined);

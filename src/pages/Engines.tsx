@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { Text } from "../components/Fields";
 import { api, errorText } from "../lib/api";
-import type { AppSettings, EngineConfig } from "../lib/types";
+import { destinationText } from "../components/DestinationLabel";
+import type { AppSettings, Destination, EngineConfig } from "../lib/types";
 import { CLOUD_KINDS } from "../lib/types";
 
 type Status = { state: "idle" | "checking" | "ok" | "fail"; detail?: string; models?: string[] };
@@ -30,6 +31,18 @@ export default function Engines({ settings, onSettings }: { settings: AppSetting
     api.listEngines().then(setList).catch((e) => setError(errorText(e)));
     api.cloudPresets().then(setCloud);
   }, []);
+
+  // The badge follows the address and model as typed, not the kind of engine.
+  const [goes, setGoes] = useState<Record<string, Destination>>({});
+  useEffect(() => {
+    let current = true;
+    Promise.all(list.map(async (e) => [e.id, await api.engineDestination(e)] as const))
+      .then((d) => current && setGoes(Object.fromEntries(d)))
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [list]);
 
   const update = (i: number, patch: Partial<EngineConfig>) => {
     setList(list.map((e, j) => (i === j ? { ...e, ...patch } : e)));
@@ -81,7 +94,11 @@ export default function Engines({ settings, onSettings }: { settings: AppSetting
       <article key={e.id} className="engine">
         <div className="engine-head">
           <h3>{e.name}</h3>
-          {isCloud && <span className="badge cloud">Cloud</span>}
+          {goes[e.id] && goes[e.id].place !== "thisComputer" && (
+            <span className="badge cloud" title={destinationText(goes[e.id])}>
+              {goes[e.id].place === "network" ? "Your network" : isCloud ? "Cloud" : "Internet"}
+            </span>
+          )}
           {settings.defaultEngineId === e.id ? (
             <span className="badge">Default</span>
           ) : (
@@ -142,7 +159,7 @@ export default function Engines({ settings, onSettings }: { settings: AppSetting
       </header>
       {error && <div className="error">{error}</div>}
 
-      <h3 className="section">On this computer</h3>
+      <h3 className="section">Your own engines</h3>
       <div className="engine-list">{local.map(card)}</div>
       <button
         className="ghost"

@@ -229,6 +229,13 @@ export interface EngineConfig {
   region: string;
 }
 
+/** Where messages go, judged by the engine's address and the model's name. */
+export interface Destination {
+  place: "thisComputer" | "network" | "internet";
+  name: string;
+  host: string;
+}
+
 export interface AppSettings {
   adultConfirmed: boolean;
   defaultEngineId: string;

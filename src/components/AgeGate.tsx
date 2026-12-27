@@ -10,8 +10,8 @@ export default function AgeGate({ onConfirm }: { onConfirm: () => void }) {
           mature themes.
         </p>
         <p className="muted">
-          Every character in Ember is an adult (18 or over). Nothing you write is sent anywhere: chats, characters and
-          pictures stay on this machine.
+          Every character in Ember is an adult (18 or over). Characters, chats and memories are kept on this computer.
+          Messages leave it only if you connect an engine that runs somewhere else, and each chat shows where they go.
         </p>
         <button className="primary" onClick={onConfirm}>
           I am 18 or older

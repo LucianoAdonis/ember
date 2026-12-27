@@ -7,6 +7,7 @@ pub mod character;
 pub mod chat;
 pub mod engine;
 pub mod error;
+pub mod place;
 pub mod prompt;
 pub mod sheet;
 pub mod store;
