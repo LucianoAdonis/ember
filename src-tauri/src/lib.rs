@@ -36,6 +36,7 @@ pub fn run() {
             commands::vault_disable,
             commands::cloud_presets,
             commands::save_character_defaults,
+            commands::list_archetypes,
             commands::generate_character,
             commands::refine_character,
             commands::rate_message,

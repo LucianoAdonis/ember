@@ -269,6 +269,12 @@ pub fn save_character_defaults(state: State<AppState>, value: Option<Character>)
     }
 }
 
+/// Ready-made characters to start from, on top of the user's defaults. Not saved.
+#[tauri::command]
+pub fn list_archetypes(state: State<AppState>) -> Vec<ember_core::archetypes::Archetype> {
+    ember_core::archetypes::archetypes(&new_character(state))
+}
+
 /// Invents a full character from a description. Not saved; opens in the studio.
 #[tauri::command]
 pub async fn generate_character(

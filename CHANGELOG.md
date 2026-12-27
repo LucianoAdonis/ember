@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Ready-made characters:** twelve archetypes to start from, with a short form to change the name, age, pronouns,
+  relationship and main sliders before chatting. Everything stays editable in the studio.
+
 ## 0.3.0
 
 - **Updates:** Settings → Updates checks GitHub for a new signed release and installs it.

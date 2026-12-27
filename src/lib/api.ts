@@ -2,6 +2,7 @@ import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 import type {
   AppSettings,
+  Archetype,
   Character,
   Chat,
   EngineConfig,
@@ -60,6 +61,7 @@ export const api = {
   getCharacter: (id: string) => call<Character>("get_character", { id }),
   newCharacter: () => call<Character>("new_character"),
   saveCharacterDefaults: (value: Character | null) => call<void>("save_character_defaults", { value }),
+  listArchetypes: () => call<Archetype[]>("list_archetypes"),
   generateCharacter: (description: string, engineId: string | null) =>
     call<Character>("generate_character", { description, engineId }),
   refineCharacter: (character: Character, instruction: string) =>

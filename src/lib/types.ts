@@ -58,6 +58,8 @@ export interface Personality {
   dislikes: string[];
 }
 
+export type SliderKey = Exclude<keyof Personality, "traits" | "likes" | "dislikes" | "custom">;
+
 export interface CustomSlider {
   name: string;
   low: string;
@@ -157,6 +159,16 @@ export interface Character {
   tags: string[];
   createdAt: string;
   updatedAt: string;
+}
+
+/** A ready-made character to start from; `character` is complete but not saved. */
+export interface Archetype {
+  id: string;
+  title: string;
+  blurb: string;
+  /** The personality sliders that matter most for this one. */
+  knobs: SliderKey[];
+  character: Character;
 }
 
 export interface Scenario {

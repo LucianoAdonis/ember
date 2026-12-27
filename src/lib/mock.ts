@@ -3,6 +3,7 @@
 
 import type {
   AppSettings,
+  Archetype,
   Character,
   Chat,
   EngineConfig,
@@ -13,6 +14,7 @@ import type {
   StreamEvent,
 } from "./types";
 import { blankCharacter } from "./defaults";
+import archetypes from "../../crates/ember-core/src/archetypes.json";
 
 let n = 0;
 const id = () => `demo-${++n}`;
@@ -94,6 +96,19 @@ async function stream(cb: (e: StreamEvent) => void, text: string) {
   }
 }
 
+/** Fills a partial archetype sheet from a blank one, as the Rust side does. */
+function fullSheet(partial: Record<string, any>): Character {
+  const c = blankCharacter() as Record<string, any>;
+  for (const [k, v] of Object.entries(partial)) c[k] = v && typeof v === "object" && !Array.isArray(v) ? { ...c[k], ...v } : v;
+  if (defaults) {
+    c.model = defaults.model;
+    c.consistency = defaults.consistency;
+    c.speech.language = defaults.speech.language;
+    c.content = { ...c.content, explicitness: defaults.content.explicitness, avoidTopics: defaults.content.avoidTopics };
+  }
+  return structuredClone(c) as Character;
+}
+
 type Args = Record<string, any>;
 
 export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
@@ -114,6 +129,7 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
       { id: "openrouter", name: "OpenRouter", kind: "openAiCloud", baseUrl: "https://openrouter.ai/api/v1", apiKey: "", defaultModel: "", region: "" },
     ]);
     case "save_character_defaults": defaults = a.value; return r(undefined);
+    case "list_archetypes": return r(archetypes.map((x) => ({ ...x, character: fullSheet(x.character) }) as Archetype));
     case "generate_character": {
       await new Promise((res) => setTimeout(res, 800));
       const c = { ...blankCharacter(), ...(defaults ?? {}), id: "", name: "Isla Moreno", age: 29, occupation: "Pastry chef", location: "Valparaíso", tagline: "Sarcastic outside, soft inside.", greetings: ["Oh, it's you. I may have saved you a croissant. Maybe."] };

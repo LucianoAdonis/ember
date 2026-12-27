@@ -2,6 +2,7 @@
 //! Kept free of Tauri so it can be tested on its own.
 
 pub mod adult;
+pub mod archetypes;
 pub mod card;
 pub mod character;
 pub mod chat;
