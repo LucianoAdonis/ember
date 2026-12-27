@@ -757,12 +757,9 @@ impl Reflection {
             let text = m.get("text").unwrap_or(m).as_str().unwrap_or("");
             let text = text.trim().to_lowercase();
             let category = m.get("category").and_then(Value::as_str).unwrap_or("");
-            let shared = matches!(
-                category.trim().to_lowercase().as_str(),
-                "relationship" | "promises"
-            );
+            let promise = category.trim().eq_ignore_ascii_case("promises");
             let names_user = (!user.is_empty() && text.contains(&user)) || text.contains("user");
-            shared || names_user || !(starts_with(&text, &full) || starts_with(&text, &first))
+            promise || names_user || !(starts_with(&text, &full) || starts_with(&text, &first))
         });
     }
 
@@ -997,7 +994,7 @@ mod tests {
     fn facts_about_the_character_are_dropped() {
         let mut r: Reflection = serde_json::from_str(
             r#"{"memories":[
-                {"text":"Mia has two brothers","category":"about you"},
+                {"text":"Mia has two brothers","category":"relationship"},
                 "Mia's favourite season is autumn",
                 {"text":"Mia promised to bake a cake","category":"promises"},
                 {"text":"Mia and Leo met in Porto","category":"events"},
