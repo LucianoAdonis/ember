@@ -19,7 +19,7 @@ struct ModelsView: View {
                         .swipeActions {
                             Button("Delete", role: .destructive) {
                                 Task {
-                                    if session.loadedModel == model { await session.unload() }
+                                    if session.loadedModel?.url == model.url { await session.unload() }
                                     store.delete(model)
                                 }
                             }
@@ -35,6 +35,16 @@ struct ModelsView: View {
                 Text("On this device")
             } footer: {
                 Text("Budget right now: \(session.live.budgetBytes.byteString) (\(session.live.availableBytes.byteString) free). A Q4_K_M file needs about its own size plus 0.5 to 1.5 GB for context.")
+            }
+
+            Section {
+                NavigationLink {
+                    ComputerView()
+                } label: {
+                    LabeledContent("On your computer", value: session.remote?.model.name ?? "")
+                }
+            } footer: {
+                Text("Chat with a bigger model running on a computer in your network.")
             }
 
             Section("Load settings") {

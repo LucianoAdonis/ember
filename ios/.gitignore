@@ -10,3 +10,6 @@ build-release/
 Cinder/Info.plist
 Cinder/Cinder.entitlements
 LlamaBinary/llama.xcframework/
+# `swift test`
+.build/
+Package.resolved

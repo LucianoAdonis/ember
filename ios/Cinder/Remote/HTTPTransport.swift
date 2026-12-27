@@ -1,0 +1,49 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+/// The real transport. Nothing is cached on disk, system proxies are skipped and
+/// redirects are refused, so a chat goes to the address the person typed.
+struct HTTPTransport: RemoteTransport {
+    func data(for request: URLRequest) async throws -> (status: Int, body: Data) {
+        let config = Self.configuration()
+        // Listing models is the first request, the one that brings up iOS's local
+        // network question; waiting lets it go through once the person allows it.
+        #if !canImport(FoundationNetworking) // read-only on Linux, where only the tests build this
+        config.waitsForConnectivity = true
+        #endif
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 30
+        let session = Self.session(config)
+        defer { session.invalidateAndCancel() }
+        let (data, response) = try await session.data(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
+    }
+
+    func stream(_ request: URLRequest, read: (Int, URLSession.AsyncBytes) async throws -> Void) async throws {
+        let config = Self.configuration()
+        // The server may load the model and read a long chat before its first byte.
+        config.timeoutIntervalForRequest = 300
+        let session = Self.session(config)
+        try await StreamLifetime.run {
+            let (bytes, response) = try await session.bytes(for: request)
+            let task = bytes.task
+            return (((response as? HTTPURLResponse)?.statusCode ?? 0, bytes), { task.cancel() })
+        } read: { status, bytes in
+            try await read(status, bytes)
+        } close: {
+            session.invalidateAndCancel()
+        }
+    }
+
+    static func configuration() -> URLSessionConfiguration {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        return config
+    }
+
+    static func session(_ config: URLSessionConfiguration) -> URLSession {
+        URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }
+}

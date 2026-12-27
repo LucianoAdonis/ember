@@ -76,8 +76,83 @@ The Get Models tab adds what the study's Phase 2 asks for:
 - **Downloads:** a background URLSession straight from Hugging Face; they keep going
   with the app closed, pause and resume, check free space first, and are verified
   against the SHA-256 before they appear in Models.
-- **Offline mode:** blocks every request; the app talks only to huggingface.co and to
-  GitHub for the catalog.
+- **Offline mode:** blocks every request; the app talks only to huggingface.co, to
+  GitHub for the catalog, and to your computer if you turn that on (next section).
+
+## Models on your computer
+
+Models > On your computer connects Cinder to a model server on a computer in the same
+network, through the OpenAI-compatible API that LM Studio, Ollama and llama.cpp's server
+share. Off until you turn it on. The code is in `Cinder/Remote/`.
+
+| Server | On the computer | Port |
+| --- | --- | --- |
+| LM Studio | Developer tab, start the server, Serve on Local Network | 1234 |
+| Ollama | set `OLLAMA_HOST=0.0.0.0` and restart it | 11434 |
+| llama.cpp | `llama-server -m model.gguf --host 0.0.0.0` | 8080 |
+
+- The chat and the API key travel over plain HTTP: anyone who can read the network's
+  traffic can read both. Use it only on networks you trust.
+- An API key (LM Studio can require one) is kept in the Keychain with the scheme, host
+  and port it was used at, and is never sent to another. Changing the address clears it,
+  edits included, and the screen says so; a key typed into an empty field stays until its
+  first use. Pasting a new key over a used one counts as an edit: change the address first.
+- Emptying the field of a key used at that address removes the saved one at once, with no
+  undo, and a model in use there stops sending it. Editing it changes nothing for that model until Connect.
+- One key is kept. Connecting elsewhere with a key replaces it; without one, it stays,
+  also for a model in use. A key counts as accepted once the server lists its models,
+  which some servers do for anyone, so a wrong key may only show when you chat.
+- **That tie is not proof of identity.** Cinder can't tell which machine answers at an
+  address. If another computer gets the same IP or `.local` name, on this network or a
+  different one, it receives the chat and the key. Closing that gap needs encryption
+  with a verified computer, which Cinder doesn't have.
+- Offline mode, or turning the connection off, ends a reply or a model listing in
+  flight at once and keeps the conversation. What was already sent can't be taken back,
+  and the server decides when it stops working on it.
+- A disconnected chat stays on screen and continues only with the same model at the same
+  address. Choosing another model starts a new chat, so the old one isn't sent to it. A
+  model that fails to load leaves the last chat in place for the model it belongs to. A
+  model file replaced by another of the same name counts as another model. Unload and
+  the benchmark end the chat.
+- A regenerated reply replaces the old one only if it finishes, or if you stop it after
+  some of the answer arrived; reasoning alone doesn't count.
+- Only local addresses are accepted: private IPv4 ranges, `.local` names and
+  single-word names. The App Transport Security exceptions in `project.yml` list the
+  same ranges.
+- **A single-word name (`nas`) isn't proof of a local computer.** The network's DNS
+  decides where it leads: a search domain or a dotless domain can take it outside, chat
+  and key included. An IP address or a `.local` name is the safer choice.
+- Redirects are meant to be refused, and the app says so when one arrives. Whether
+  URLSession really calls the delegate that refuses them is not verified (next section).
+- iOS asks for the local network permission on the first connection. The simulator
+  doesn't have that permission, so test it on a device.
+- No discovery yet: you type the address. The reply stops if Cinder leaves the screen.
+
+### Tests
+
+`swift test` in this folder checks that code, the chat session and the connection logic
+on a Mac or Linux, with a scripted transport in place of the network and stubs for
+llama.cpp and the device numbers (`Tests/Stubs`): no server, no sockets. `Package.swift`
+is only for this. `scripts/check-protections.py` removes the main protections one at a
+time in a temporary copy and expects the tests to fail each time (a few minutes; words
+after it pick some, so it can run in parts; on a Mac it skips the one check of
+`HTTPTransport`'s stand-in). CI runs the tests on Linux and
+macOS, not the script.
+
+The app compiles for iOS with all of this (2026-12-27, Xcode 26.6). Not verified yet,
+because it needs a real device:
+
+- The Keychain (`ComputerKey`) and the screens: no test runs them.
+- `HTTPTransport`: compiled against Apple's API, but only run on Linux, over a hand-written
+  stand-in for `URLSession.bytes(for:)` (`Tests/Stubs/URLSessionBytes.swift`). It proves
+  that the app's code never opens a request on a closed session, not how Apple's behaves.
+- Redirects: the tests call the delegate by hand. That URLSession finds it (its
+  signature and selector) and that no request follows a real 3xx is unproven.
+- Cancelling: the tests prove the order of opening, cancelling and closing with a fake
+  session, not that URLSession ends a real request at once or never fails in between. Offline mode
+  and a switch of models wait for that end.
+- The local network permission, plain HTTP to a local address, and what the screens do
+  when switching tabs or clearing the key field.
 
 ## Known limits of the proof
 
@@ -107,8 +182,8 @@ make beta BUILD=n APPLY=1   # What to Test from notes.txt, and the build in "Cin
 
 ### CI and TestFlight from GitHub
 
-`.github/workflows/ios.yml` compiles the app unsigned on every pull request and push
-to `main` that touches `ios/`, on GitHub's macOS runner (Xcode 26.6, the newest it
+`.github/workflows/ios.yml` compiles the app unsigned and runs the tests on every
+pull request and push to `main` that touches `ios/`, on GitHub's macOS runner (Xcode 26.6, the newest it
 has; free for this public repo). It also uploads to TestFlight without the Mac:
 
 - **Actions > iOS > Run workflow**, with a build number. Untick *upload* for a
@@ -134,4 +209,5 @@ shared with uploads from the Mac, so always pick one above the last.
 Each build has a package in `docs/testflight/<version>-<build>/`; start a new one from a
 copy of the last with `build` raised. Build 1 (0.1) went up on 2026-12-04: both memory
 entitlements survived App Store signing, and Apple marked it VALID and in beta testing
-the same morning.
+the same morning. Build 3 (from PR 6, `c01ca08`) is the first with models on your
+computer; its `notes.txt` lists what to try on an iPhone.

@@ -1,0 +1,10 @@
+New: Models > On your computer. Chat with a model served by LM Studio, Ollama or llama.cpp on a computer in the same Wi-Fi. Use invented chats and a network you trust: nothing is encrypted yet.
+
+Please try:
+1. Connect and allow the local network question. Then turn it off in Settings > Privacy & Security > Local Network and connect again: the message should say what to do.
+2. Send a message, and press Stop in the middle of a long reply. Then turn on Offline mode in the middle of another. The chat must stay.
+3. If your server asks for a key: try a wrong one, then the right one. Leave the field, come back and press Backspace once: does the whole key go?
+4. Empty the key field and send again: the server should refuse.
+5. Change tabs while it connects, and while a reply arrives.
+6. Change to another model and back: a chat must never continue with another model.
+7. Import a different model file with the same name as one you chatted with: it must start a new chat.

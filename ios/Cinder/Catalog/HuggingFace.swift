@@ -1,16 +1,5 @@
 import Foundation
 
-/// Settings that decide what the app may reach on the network. Cinder talks to
-/// huggingface.co (and its download CDN) and to raw.githubusercontent.com for the
-/// catalog, nothing else; Offline mode blocks even that.
-enum AppSettings {
-    static let offlineKey = "offlineMode"
-    static let adultKey = "adultConfirmed"
-
-    static var offline: Bool { UserDefaults.standard.bool(forKey: offlineKey) }
-    static var adultConfirmed: Bool { UserDefaults.standard.bool(forKey: adultKey) }
-}
-
 enum NetworkError: LocalizedError {
     case offline
     case gated(String)

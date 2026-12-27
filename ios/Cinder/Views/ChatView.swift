@@ -8,18 +8,31 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if session.loadedModel == nil {
+            if session.activeModelName == nil, session.messages.isEmpty {
                 ContentUnavailableView(
                     "No model loaded",
                     systemImage: "shippingbox",
-                    description: Text("Load a GGUF model in the Models tab.")
+                    description: Text("Load a GGUF model in the Models tab, or connect to one on your computer there.")
                 )
             } else {
+                if let host = session.remote?.model.host {
+                    Label("Running on your computer (\(host))", systemImage: "desktopcomputer")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 6)
+                }
                 messageList
-                inputBar
+                if session.activeModelName != nil {
+                    inputBar
+                } else {
+                    Text(howToContinue)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding()
+                }
             }
         }
-        .navigationTitle(session.loadedModel?.name ?? "Cinder")
+        .navigationTitle(session.activeModelName ?? "Cinder")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -31,6 +44,19 @@ struct ChatView: View {
         .sheet(isPresented: $showSettings) { ChatSettingsView() }
     }
 
+    /// Under a chat whose model is not in use.
+    private var howToContinue: String {
+        if let model = session.loadingModel { return "Loading \(model.name)…" }
+        switch session.chatOwner {
+        case .computer(_, let name):
+            return "Disconnected. To continue this chat, use \(name) again in Models > On your computer. Choosing another model starts a new chat."
+        case .device(let url, _):
+            return "No model is loaded. To continue this chat, load \(url.deletingPathExtension().lastPathComponent) again in Models. Choosing another model starts a new chat."
+        case nil:
+            return "Choose a model in Models to start a chat."
+        }
+    }
+
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -39,8 +65,13 @@ struct ChatView: View {
                         MessageBubble(message: message, isStreaming: session.isGenerating && message.id == session.messages.last?.id)
                             .id(message.id)
                     }
-                    if !session.isGenerating, session.messages.last?.role == .assistant {
+                    if session.activeModelName != nil, !session.isGenerating, session.messages.last?.role == .assistant {
                         Button("Regenerate", systemImage: "arrow.clockwise") { session.regenerate() }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                    }
+                    if session.activeModelName != nil, !session.isGenerating, session.messages.last?.role == .user {
+                        Button("Try Again", systemImage: "arrow.clockwise") { session.regenerate() }
                             .font(.caption)
                             .buttonStyle(.bordered)
                     }
@@ -67,8 +98,7 @@ struct ChatView: View {
                 }
             } else {
                 Button {
-                    session.send(draft)
-                    draft = ""
+                    if session.send(draft) { draft = "" }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.title)
                 }
@@ -120,7 +150,9 @@ private struct MessageBubble: View {
         var parts = [
             String(format: "%.1f tok/s", s.generationTokensPerSecond),
             "\(s.generatedTokens) tok",
-            String(format: "prompt %d tok %.1f tok/s", s.promptTokensEvaluated, s.promptTokensPerSecond),
+            s.onComputer
+                ? String(format: "first token %.1f s", s.promptSeconds)
+                : String(format: "prompt %d tok %.1f tok/s", s.promptTokensEvaluated, s.promptTokensPerSecond),
         ]
         if s.stopReason != .endOfTurn { parts.append(s.stopReason.rawValue) }
         if s.droppedTurns > 0 { parts.append("\(s.droppedTurns) old turns dropped") }

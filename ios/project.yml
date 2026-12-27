@@ -38,6 +38,17 @@ targets:
         UILaunchScreen: {}
         # Only iOS's own encryption (none of the app's own yet): exempt.
         ITSAppUsesNonExemptEncryption: false
+        # Chatting with a model server on the person's computer (Cinder/Remote).
+        NSLocalNetworkUsageDescription: Cinder connects to the model server running on your computer, at the address you enter.
+        # Those servers speak plain HTTP. iOS 17 and later want the private ranges
+        # listed; RemoteAddress.isLocal accepts the same ones.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSExceptionDomains:
+            10.0.0.0/8: { NSExceptionAllowsInsecureHTTPLoads: true }
+            172.16.0.0/12: { NSExceptionAllowsInsecureHTTPLoads: true }
+            192.168.0.0/16: { NSExceptionAllowsInsecureHTTPLoads: true }
+            169.254.0.0/16: { NSExceptionAllowsInsecureHTTPLoads: true }
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         # Lets you drop .gguf files into the app from Finder or the Files app.

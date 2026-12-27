@@ -4,7 +4,7 @@ import SwiftUI
 struct CinderApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @State private var store = ModelStore()
-    @State private var session = ChatSession()
+    @State private var session = ChatSession(transport: HTTPTransport())
     @State private var catalog = Catalog()
 
     var body: some Scene {
