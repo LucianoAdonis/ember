@@ -136,7 +136,8 @@ llama.cpp and the device numbers (`Tests/Stubs`): no server, no sockets. `Packag
 is only for this. `scripts/check-protections.py` removes the main protections one at a
 time in a temporary copy and expects the tests to fail each time (a few minutes; words
 after it pick some, so it can run in parts; on a Mac it skips the one check of
-`HTTPTransport`'s stand-in). CI doesn't run either yet.
+`HTTPTransport`'s stand-in). CI runs the tests on Linux and
+macOS, not the script.
 
 Not verified yet, because it needs a build for iOS and a real device:
 
@@ -180,8 +181,8 @@ make beta BUILD=n APPLY=1   # What to Test from notes.txt, and the build in "Cin
 
 ### CI and TestFlight from GitHub
 
-`.github/workflows/ios.yml` compiles the app unsigned on every pull request and push
-to `main` that touches `ios/`, on GitHub's macOS runner (Xcode 26.6, the newest it
+`.github/workflows/ios.yml` compiles the app unsigned and runs the tests on every
+pull request and push to `main` that touches `ios/`, on GitHub's macOS runner (Xcode 26.6, the newest it
 has; free for this public repo). It also uploads to TestFlight without the Mac:
 
 - **Actions > iOS > Run workflow**, with a build number. Untick *upload* for a

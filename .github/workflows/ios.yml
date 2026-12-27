@@ -2,7 +2,8 @@ name: iOS
 # Cinder, the iPhone and iPad app in ios/ (ios/README.md, CI and TestFlight).
 #
 # - Every pull request and push to main that touches ios/ compiles the app for
-#   devices without signing, on GitHub's macOS runner (free for public repos).
+#   devices without signing, on GitHub's macOS runner (free for public repos), and
+#   runs `swift test` in ios/ on Linux and on that runner: no server, no network.
 # - Run it by hand (Actions > iOS > Run workflow) with a build number, or push a
 #   tag like ios-v0.1-b2, to make a Release archive, sign it for the App Store
 #   with cloud-managed signing and upload it to TestFlight. "upload: false" is a
@@ -45,6 +46,24 @@ env:
   DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 
 jobs:
+  test:
+    if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      # The same as below: actions/checkout can't read SHA-256 repositories.
+      - name: Checkout
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git fetch --depth 1 -q origin "${{ github.sha }}"
+          git checkout -q --detach FETCH_HEAD
+      - name: Tests
+        working-directory: ios
+        run: |
+          swift --version
+          swift test --scratch-path "$RUNNER_TEMP/tests"
+
   build:
     if: github.event_name != 'workflow_dispatch' && github.ref_type != 'tag'
     runs-on: macos-26
@@ -71,6 +90,11 @@ jobs:
           make project
           xcodebuild -project Cinder.xcodeproj -scheme Cinder -destination 'generic/platform=iOS' \
             -derivedDataPath build CODE_SIGNING_ALLOWED=NO build | { grep -E "error:|warning:|\*\* BUILD|Compiling|Ld " || true; }
+      - name: Tests, with Apple's Foundation
+        if: success() || failure()
+        working-directory: ios
+        timeout-minutes: 10
+        run: swift test --scratch-path "$RUNNER_TEMP/tests"
 
   testflight:
     if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
