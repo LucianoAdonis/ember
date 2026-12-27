@@ -1,0 +1,86 @@
+name: Windows test
+# Builds Ember on a clean Windows machine and checks it there, including a chat with a real Ollama.
+# Uploads nothing: no artifacts, no caches, no release. Results are only in the log.
+on:
+  push:
+    # Runs when this file is pushed to the branch, not on every later commit.
+    branches: [claude/ember-windows-fixes]
+    paths: [.github/workflows/windows-test.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-test-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      OLLAMA_VERSION: v0.40.26
+      OLLAMA_SHA256: 29af00634c3e9122d0c48bc4973b96b5a1fd62ce359b0a25043c36c522bfc891
+      MODEL: qwen3.5:0.8b
+    steps:
+      # actions/checkout can't read SHA-256 repositories, so fetch with plain git.
+      - name: Checkout
+        shell: bash
+        run: |
+          git init --object-format=sha256 -q .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --depth 1 -q origin "${{ github.sha }}"
+          git checkout -q --detach FETCH_HEAD
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - run: pnpm install --frozen-lockfile
+
+      - name: Core tests
+        run: cargo test -p ember-core
+
+      - name: Build Ember Test
+        run: pnpm tauri build --no-bundle -c src-tauri/tauri.test.conf.json
+
+      - name: Start it, then start it again
+        run: |
+          $exe = Resolve-Path target\release\ember-app.exe
+          $first = Start-Process $exe -PassThru
+          Start-Sleep 20
+          $first.Refresh()
+          if ($first.HasExited) { throw "The app closed during startup (code $($first.ExitCode))." }
+          if ($first.MainWindowTitle -ne 'Ember Test') { throw "Unexpected window title: '$($first.MainWindowTitle)'" }
+          $second = Start-Process $exe -PassThru
+          if (-not $second.WaitForExit(20000)) { throw 'A second copy stayed open.' }
+          $first.Refresh()
+          if ($first.HasExited) { throw 'The first copy closed when the second one started.' }
+          Stop-Process -Id $first.Id -Force
+          'The app stays open, and starting it again does not open a second copy.'
+
+      - name: Start Ollama with a small thinking model
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'ollama.zip'
+          curl.exe -fsSL -o $zip "https://github.com/ollama/ollama/releases/download/$env:OLLAMA_VERSION/ollama-windows-amd64.zip"
+          if ($LASTEXITCODE) { throw 'Could not download Ollama.' }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:OLLAMA_SHA256) { throw 'The Ollama download has the wrong checksum.' }
+          $dir = Join-Path $env:RUNNER_TEMP 'ollama'
+          Expand-Archive $zip $dir
+          Start-Process "$dir\ollama.exe" -ArgumentList 'serve' -WindowStyle Hidden
+          Start-Sleep 5
+          & "$dir\ollama.exe" pull $env:MODEL
+          if ($LASTEXITCODE) { throw 'Could not download the model.' }
+
+      - name: Chat with it through Ember's engine code
+        env:
+          EMBER_LIVE_OLLAMA: http://127.0.0.1:11434/v1
+        run: cargo test -p ember-core --test live_ollama -- --ignored --nocapture
