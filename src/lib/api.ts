@@ -4,6 +4,7 @@ import type {
   AppSettings,
   Character,
   Chat,
+  ChatContext,
   EngineConfig,
   Feedback,
   Memory,
@@ -106,6 +107,9 @@ export const api = {
   exportTrainingData: (characterId: string) => call<string>("export_training_data", { characterId }),
 
   listMemories: (characterId: string) => call<Memory[]>("list_memories", { characterId }),
+  listPastMemories: (characterId: string) => call<Memory[]>("list_past_memories", { characterId }),
+  restoreMemory: (id: string) => call<void>("restore_memory", { id }),
+  contextReport: (chatId: string) => call<ChatContext | null>("context_report", { chatId }),
   addMemory: (characterId: string, text: string, category: string, pinned: boolean) =>
     call<Memory>("add_memory", { characterId, text, category, pinned }),
   updateMemory: (id: string, text: string, category: string, pinned: boolean) =>

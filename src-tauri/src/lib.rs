@@ -1,7 +1,9 @@
 mod commands;
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use ember_core::store::Store;
 use tauri::Manager;
@@ -9,6 +11,8 @@ use tauri::Manager;
 pub struct AppState {
     pub store: Mutex<Store>,
     pub cancel: AtomicBool,
+    /// Context size each engine and model reported, and when it was asked.
+    pub loaded: Mutex<HashMap<String, (Instant, Option<u32>)>>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -25,6 +29,7 @@ pub fn run() {
             app.manage(AppState {
                 store: Mutex::new(store),
                 cancel: AtomicBool::new(false),
+                loaded: Mutex::new(HashMap::new()),
             });
             Ok(())
         })
@@ -76,6 +81,9 @@ pub fn run() {
             commands::suggest_replies,
             commands::preview_reply,
             commands::list_memories,
+            commands::list_past_memories,
+            commands::restore_memory,
+            commands::context_report,
             commands::add_memory,
             commands::update_memory,
             commands::delete_memory,

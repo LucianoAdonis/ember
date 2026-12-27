@@ -149,17 +149,14 @@ fn finding_one_damaged_row_hides_whole_chat() {
 }
 
 #[test]
-fn finding_no_schema_version() {
+fn schema_version_is_recorded() {
     let p = tmp();
     drop(Store::open(&p).unwrap());
     let v: i64 = Connection::open(&p)
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(
-        v, 0,
-        "no schema version recorded; future ALTERs have nothing to key on"
-    );
+    assert!(v >= 1);
 }
 
 #[test]

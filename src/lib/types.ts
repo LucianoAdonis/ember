@@ -71,6 +71,8 @@ export interface Consistency {
   memorySlots: number;
   summaries: boolean;
   recallWindow: number;
+  /** Percent of the context kept for what is brought back from memory. */
+  memoryShare: number;
 }
 
 export interface Learned {
@@ -194,6 +196,30 @@ export interface Memory {
   category: string;
   pinned: boolean;
   createdAt: string;
+  /** The user message it was learned from; null when the user wrote or edited it. */
+  sourceMessageId: string | null;
+  /** When it stopped being true, for past memories. */
+  retiredAt: string | null;
+}
+
+/** What went into the prompt for the latest reply. Sizes are estimated tokens. */
+export interface ChatContext {
+  window: number;
+  reply: number;
+  sheet: number;
+  pinned: number;
+  summary: number;
+  background: number;
+  recent: number;
+  recentMessages: number;
+  olderMessages: number;
+  sheetTrimmed: boolean;
+  memoryIds: string[];
+  moments: { messageId: string; date: string | null; text: string }[];
+  setWindow: number;
+  /** The context the engine loaded the model with, when it says. */
+  loadedWindow: number | null;
+  engineName: string;
 }
 
 export const MEMORY_CATEGORIES = ["about you", "relationship", "events", "preferences", "promises"];

@@ -67,7 +67,7 @@ export function blankCharacter(): Character {
       maxTokens: 400,
       contextTokens: 8192,
     },
-    consistency: { reminder: "", autoReminder: true, memorySlots: 12, summaries: true, recallWindow: 6 },
+    consistency: { reminder: "", autoReminder: true, memorySlots: 12, summaries: true, recallWindow: 6, memoryShare: 15 },
     learned: { styleNotes: "", likedExamples: [], useLikedExamples: true },
     lore: [],
     greetings: [],

@@ -5,6 +5,7 @@ import type {
   AppSettings,
   Character,
   Chat,
+  ChatContext,
   EngineConfig,
   Feedback,
   Memory,
@@ -69,9 +70,10 @@ const summaries: Record<string, string> = {};
 const chats: Chat[] = [];
 const messages: Message[] = [];
 const memories: Memory[] = [
-  { id: id(), characterId: demo.id, text: "Leo's dog is called Pixel", category: "about you", pinned: true, createdAt: now() },
-  { id: id(), characterId: demo.id, text: "They first met at the bakery counter", category: "relationship", pinned: false, createdAt: now() },
-  { id: id(), characterId: demo.id, text: "Promised to take her to the jazz bar on Friday", category: "promises", pinned: false, createdAt: now() },
+  { id: id(), characterId: demo.id, text: "Leo's dog is called Pixel", category: "about you", pinned: true, createdAt: now(), sourceMessageId: null, retiredAt: null },
+  { id: id(), characterId: demo.id, text: "They first met at the bakery counter", category: "relationship", pinned: false, createdAt: now(), sourceMessageId: null, retiredAt: null },
+  { id: id(), characterId: demo.id, text: "Promised to take her to the jazz bar on Friday", category: "promises", pinned: false, createdAt: now(), sourceMessageId: null, retiredAt: null },
+  { id: id(), characterId: demo.id, text: "Leo works at a bank", category: "about you", pinned: false, createdAt: now(), sourceMessageId: null, retiredAt: now() },
 ];
 const listeners: Record<string, ((p: string) => void)[]> = {};
 
@@ -236,8 +238,22 @@ export async function mockInvoke<T>(cmd: string, a: Args = {}): Promise<T> {
     }
     case "stop_generation": return r(undefined);
     case "suggest_replies": return r(["I came for you, obviously.", "Croissants. Definitely the croissants.", "Want to close early and go to the beach?"]);
-    case "list_memories": return r(memories.filter((m) => m.characterId === a.characterId));
-    case "add_memory": { const m = { id: id(), characterId: a.characterId, text: a.text, category: a.category, pinned: a.pinned, createdAt: now() }; memories.unshift(m); return r(m); }
+    case "list_memories": return r(memories.filter((m) => m.characterId === a.characterId && !m.retiredAt));
+    case "list_past_memories": return r(memories.filter((m) => m.characterId === a.characterId && m.retiredAt));
+    case "restore_memory": { const m = memories.find((x) => x.id === a.id); if (m) m.retiredAt = null; return r(undefined); }
+    case "context_report": {
+      const inChat = messages.filter((m) => m.chatId === a.chatId);
+      if (!inChat.some((m) => m.role === "user")) return r(null);
+      const report: ChatContext = {
+        window: 4096, reply: 400, sheet: 720, pinned: 14, summary: 260, background: 390, recent: 1650,
+        recentMessages: inChat.length, olderMessages: 212, sheetTrimmed: false,
+        memoryIds: memories.filter((m) => !m.retiredAt).slice(0, 2).map((m) => m.id),
+        moments: [{ messageId: "demo", date: "14 Nov 2026", text: "Leo: My sister Ana is visiting in January.\n  Mia: Then I'm making her the lemon tart." }],
+        setWindow: 8192, loadedWindow: 4096, engineName: "LM Studio",
+      };
+      return r(report);
+    }
+    case "add_memory": { const m = { id: id(), characterId: a.characterId, text: a.text, category: a.category, pinned: a.pinned, createdAt: now(), sourceMessageId: null, retiredAt: null }; memories.unshift(m); return r(m); }
     case "update_memory": { const m = memories.find((x) => x.id === a.id); if (m) { m.text = a.text; m.category = a.category; m.pinned = a.pinned; } return r(undefined); }
     case "delete_memory": memories.splice(memories.findIndex((m) => m.id === a.id), 1); return r(undefined);
   }

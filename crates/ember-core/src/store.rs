@@ -15,6 +15,8 @@ use uuid::Uuid;
 use crate::character::Character;
 use crate::chat::{Chat, Feedback, Memory, Message, Role, Scenario};
 use crate::error::{Error, Result};
+use crate::prompt::Reflection;
+use crate::recall;
 use crate::vault::{self, VaultKey};
 
 pub struct Store {
@@ -65,7 +67,10 @@ CREATE TABLE IF NOT EXISTS memories (
     text TEXT NOT NULL,
     category TEXT NOT NULL DEFAULT '',
     pinned INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    source_message_id TEXT,
+    retired_at TEXT,
+    retired_by TEXT
 );
 CREATE TABLE IF NOT EXISTS summaries (
     chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
@@ -93,6 +98,33 @@ CREATE TABLE IF NOT EXISTS vault (
 );
 "#;
 
+/// Columns added after the first release, as (table, column, type).
+const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("memories", "source_message_id", "TEXT"),
+    ("memories", "retired_at", "TEXT"),
+    ("memories", "retired_by", "TEXT"),
+];
+const SCHEMA_VERSION: i64 = 1;
+
+/// Brings a database made by an older version up to date. Safe to run on every start.
+fn migrate(conn: &Connection) -> Result<()> {
+    for (table, column, kind) in ADDED_COLUMNS {
+        let known: bool = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            [table, column],
+            |r| Ok(r.get::<_, i64>(0)? > 0),
+        )?;
+        if !known {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+        }
+    }
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < SCHEMA_VERSION {
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultStatus {
@@ -114,6 +146,7 @@ impl Store {
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         let vault_enabled: bool =
             conn.query_row("SELECT COUNT(*) FROM vault", [], |r| r.get::<_, i64>(0))? > 0;
         Ok(Self {
@@ -581,12 +614,22 @@ impl Store {
     }
 
     pub fn delete_message(&self, id: &str) -> Result<()> {
-        self.conn
-            .execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        // The summary counts messages from the start of the chat, so one fewer moves its end.
+        tx.execute(
+            "UPDATE summaries SET upto = upto - 1 WHERE upto > 0 AND EXISTS (
+                 SELECT 1 FROM messages m WHERE m.id = ?1 AND m.chat_id = summaries.chat_id
+                 AND (SELECT COUNT(*) FROM messages e WHERE e.chat_id = m.chat_id AND e.seq <= m.seq)
+                     <= summaries.upto)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Deletes this message and everything after it (rewind).
+    /// Deletes this message and everything after it (rewind), and undoes what the character
+    /// learned from those messages: new facts go, and facts they replaced are true again.
     pub fn rewind_to(&self, id: &str) -> Result<()> {
         let (chat_id, seq): (String, i64) = self
             .conn
@@ -597,20 +640,32 @@ impl Store {
             )
             .optional()?
             .ok_or_else(|| Error::NotFound(format!("message {id}")))?;
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM memories WHERE pinned = 0 AND source_message_id IN
+                 (SELECT id FROM messages WHERE chat_id = ?1 AND seq >= ?2)",
+            params![chat_id, seq],
+        )?;
+        tx.execute(
+            "UPDATE memories SET retired_at = NULL, retired_by = NULL WHERE retired_by IN
+                 (SELECT id FROM messages WHERE chat_id = ?1 AND seq >= ?2)",
+            params![chat_id, seq],
+        )?;
+        tx.execute(
             "DELETE FROM messages WHERE chat_id = ?1 AND seq >= ?2",
             params![chat_id, seq],
         )?;
         // A summary that covered rewound messages is no longer true.
-        let remaining: i64 = self.conn.query_row(
+        let remaining: i64 = tx.query_row(
             "SELECT COUNT(*) FROM messages WHERE chat_id = ?1",
             [&chat_id],
             |r| r.get(0),
         )?;
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM summaries WHERE chat_id = ?1 AND upto > ?2",
             params![chat_id, remaining],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -623,13 +678,21 @@ impl Store {
             &format!("{} (branch)", src.title),
             &src.scenario,
         )?;
+        let mut copied = 0;
         for m in self.list_messages(&src.id)? {
+            copied += 1;
             let mut copy = self.add_message(&chat.id, m.role, "")?;
             copy.variants = m.variants.clone();
             copy.active = m.active;
             self.write_variants(&copy)?;
             if m.id == message_id {
                 break;
+            }
+        }
+        // The story so far comes along, unless it already tells what happens after the branch.
+        if let Some((upto, text)) = self.get_summary(&src.id)? {
+            if upto <= copied {
+                self.set_summary(&chat.id, upto, &text)?;
             }
         }
         Ok(chat)
@@ -683,14 +746,60 @@ impl Store {
         Ok(())
     }
 
+    /// Stores a summary written in the background, if the chat is still the one it was written
+    /// for: `last_id` is still its message number `upto`, and nobody (the user, another job)
+    /// changed the summary it started from. Returns whether it was stored.
+    pub fn fold_summary(
+        &self,
+        chat_id: &str,
+        previous: Option<&str>,
+        upto: usize,
+        last_id: &str,
+        text: &str,
+    ) -> Result<bool> {
+        let current = self.get_summary(chat_id)?.map(|(_, t)| t);
+        if current.as_deref() != previous {
+            return Ok(false);
+        }
+        let at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages WHERE chat_id = ?1 ORDER BY seq LIMIT 1 OFFSET ?2",
+                params![chat_id, upto.saturating_sub(1) as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if at.as_deref() != Some(last_id) {
+            return Ok(false);
+        }
+        self.set_summary(chat_id, upto, text)?;
+        Ok(true)
+    }
+
     // ---- memories ----
 
+    /// Everything the character holds true now, pinned first, then newest first.
     pub fn list_memories(&self, character_id: &str) -> Result<Vec<Memory>> {
+        self.memory_rows(
+            character_id,
+            "retired_at IS NULL ORDER BY pinned DESC, created_at DESC",
+        )
+    }
+
+    /// Facts that stopped being true, most recently retired first.
+    pub fn list_past_memories(&self, character_id: &str) -> Result<Vec<Memory>> {
+        self.memory_rows(
+            character_id,
+            "retired_at IS NOT NULL ORDER BY retired_at DESC",
+        )
+    }
+
+    fn memory_rows(&self, character_id: &str, filter_and_order: &str) -> Result<Vec<Memory>> {
         self.ensure_open()?;
-        let mut st = self.conn.prepare(
-            "SELECT id, character_id, text, category, pinned, created_at FROM memories WHERE character_id = ?1
-             ORDER BY pinned DESC, created_at DESC",
-        )?;
+        let mut st = self.conn.prepare(&format!(
+            "SELECT id, character_id, text, category, pinned, created_at, source_message_id, retired_at
+             FROM memories WHERE character_id = ?1 AND {filter_and_order}"
+        ))?;
         let rows = st.query_map([character_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -699,11 +808,13 @@ impl Store {
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, character_id, text, category, pinned, created_at) = row?;
+            let (id, character_id, text, category, pinned, created_at, source, retired) = row?;
             out.push(Memory {
                 id,
                 character_id,
@@ -711,6 +822,8 @@ impl Store {
                 category,
                 pinned: pinned != 0,
                 created_at,
+                source_message_id: source,
+                retired_at: retired,
             });
         }
         Ok(out)
@@ -723,6 +836,17 @@ impl Store {
         category: &str,
         pinned: bool,
     ) -> Result<Memory> {
+        self.insert_memory(character_id, text, category, pinned, None)
+    }
+
+    fn insert_memory(
+        &self,
+        character_id: &str,
+        text: &str,
+        category: &str,
+        pinned: bool,
+        source_message_id: Option<&str>,
+    ) -> Result<Memory> {
         self.ensure_open()?;
         let m = Memory {
             id: new_id(),
@@ -731,16 +855,34 @@ impl Store {
             category: category.trim().to_lowercase(),
             pinned,
             created_at: now(),
+            source_message_id: source_message_id.map(str::to_string),
+            retired_at: None,
         };
         self.conn.execute(
-            "INSERT INTO memories(id, character_id, text, category, pinned, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![m.id, m.character_id, self.seal(&m.text), m.category, m.pinned as i64, m.created_at],
+            "INSERT INTO memories(id, character_id, text, category, pinned, created_at, source_message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![m.id, m.character_id, self.seal(&m.text), m.category, m.pinned as i64, m.created_at, m.source_message_id],
         )?;
         Ok(m)
     }
 
+    /// A change made by the user. New wording makes the fact theirs, so rewinding the chat it
+    /// came from no longer takes it away.
     pub fn update_memory(&self, id: &str, text: &str, category: &str, pinned: bool) -> Result<()> {
         self.ensure_open()?;
+        let old: Option<String> = self
+            .conn
+            .query_row("SELECT text FROM memories WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let old = self.unseal(old.ok_or_else(|| Error::NotFound(format!("memory {id}")))?)?;
+        if old != text.trim() {
+            self.conn.execute(
+                "UPDATE memories SET source_message_id = NULL WHERE id = ?1",
+                [id],
+            )?;
+        }
         self.conn.execute(
             "UPDATE memories SET text = ?2, category = ?3, pinned = ?4 WHERE id = ?1",
             params![
@@ -756,6 +898,92 @@ impl Store {
     pub fn delete_memory(&self, id: &str) -> Result<()> {
         self.conn
             .execute("DELETE FROM memories WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Makes a past memory true again.
+    pub fn restore_memory(&self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE memories SET retired_at = NULL, retired_by = NULL WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// Applies what the model noted after an exchange. `message_id` is the user message it
+    /// started with and `known` the memories the model was shown, in that order.
+    ///
+    /// Small models get this wrong now and then, so nothing here destroys anything: feelings
+    /// move at most 4 points, a corrected or forgotten fact is retired rather than deleted,
+    /// and pinned memories are never touched.
+    pub fn apply_reflection(
+        &self,
+        character_id: &str,
+        message_id: &str,
+        known: &[Memory],
+        r: &Reflection,
+    ) -> Result<()> {
+        self.ensure_open()?;
+        // The user may have rewound the exchange while the model was thinking about it.
+        let still_there: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE id = ?1",
+            [message_id],
+            |row| row.get(0),
+        )?;
+        if still_there == 0 {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        let mut c = self.get_character(character_id)?;
+        let step = |old: u8, new: Option<i64>| -> u8 {
+            new.map_or(old, |n| {
+                n.clamp(old as i64 - 4, old as i64 + 4).clamp(0, 100) as u8
+            })
+        };
+        c.relationship.affection = step(c.relationship.affection, r.affection);
+        c.relationship.trust = step(c.relationship.trust, r.trust);
+        if let Some(m) = r.mood.as_deref().map(str::trim) {
+            if !m.is_empty() && m.len() < 40 {
+                c.relationship.mood = m.to_lowercase();
+            }
+        }
+        self.save_character(c)?;
+
+        let retire = |id: &str| -> Result<bool> {
+            Ok(self.conn.execute(
+                "UPDATE memories SET retired_at = ?2, retired_by = ?3
+                 WHERE id = ?1 AND pinned = 0 AND retired_at IS NULL",
+                params![id, now(), message_id],
+            )? > 0)
+        };
+        let updates = r.updates(known.len());
+        for (i, text) in &updates {
+            let old = &known[*i];
+            if recall::says_the_same(text, &old.text) && recall::says_the_same(&old.text, text) {
+                continue;
+            }
+            if retire(&old.id)? {
+                self.insert_memory(character_id, text, &old.category, false, Some(message_id))?;
+            }
+        }
+        for i in r.forgets(known.len()) {
+            // A number in both lists means "corrected", not "gone".
+            if !updates.iter().any(|(u, _)| *u == i) {
+                retire(&known[i].id)?;
+            }
+        }
+        let mut have: Vec<String> = self
+            .list_memories(character_id)?
+            .into_iter()
+            .map(|m| m.text)
+            .collect();
+        for (text, category) in r.memory_items().into_iter().take(3) {
+            if !have.iter().any(|h| recall::says_the_same(&text, h)) {
+                self.insert_memory(character_id, &text, &category, false, Some(message_id))?;
+                have.push(text);
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -886,6 +1114,147 @@ mod tests {
         assert_eq!(s.get_setting::<Vec<i32>>("k").unwrap(), Some(vec![1, 2]));
         s.delete_character(&c.id).unwrap();
         assert!(s.list_memories(&c.id).unwrap().is_empty());
+    }
+
+    fn reflect(json: &str) -> Reflection {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn learning_replaces_and_rewinding_undoes_it() {
+        let s = Store::in_memory().unwrap();
+        let c = mia(&s);
+        let chat = s.create_chat(&c.id, "t", &Scenario::default()).unwrap();
+        let m1 = s
+            .add_message(&chat.id, Role::User, "I live in Lima")
+            .unwrap();
+        s.apply_reflection(
+            &c.id,
+            &m1.id,
+            &[],
+            &reflect(r#"{"affection":90,"mood":" Happy ","memories":["Leo lives in Lima","Leo lives in Lima."]}"#),
+        )
+        .unwrap();
+        let known = s.list_memories(&c.id).unwrap();
+        assert_eq!(known.len(), 1);
+        let after = s.get_character(&c.id).unwrap().relationship;
+        assert_eq!((after.affection, after.mood.as_str()), (54, "happy"));
+
+        let m2 = s
+            .add_message(&chat.id, Role::User, "I moved to Quito")
+            .unwrap();
+        s.apply_reflection(
+            &c.id,
+            &m2.id,
+            &known,
+            &reflect(r#"{"update":[{"number":1,"text":"Leo lives in Quito"}],"forget":[1]}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            s.list_memories(&c.id).unwrap()[0].text,
+            "Leo lives in Quito"
+        );
+        assert_eq!(
+            s.list_past_memories(&c.id).unwrap()[0].text,
+            "Leo lives in Lima"
+        );
+
+        // The move never happened.
+        s.rewind_to(&m2.id).unwrap();
+        let now = s.list_memories(&c.id).unwrap();
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].text, "Leo lives in Lima");
+        assert!(s.list_past_memories(&c.id).unwrap().is_empty());
+
+        // A reflection that finishes after the rewind changes nothing.
+        s.apply_reflection(&c.id, &m2.id, &now, &reflect(r#"{"forget":[1]}"#))
+            .unwrap();
+        assert_eq!(s.list_memories(&c.id).unwrap().len(), 1);
+
+        // Reworded by the user: theirs now, so a rewind leaves it.
+        s.update_memory(&now[0].id, "Leo grew up in Lima", "events", false)
+            .unwrap();
+        s.rewind_to(&m1.id).unwrap();
+        assert_eq!(s.list_memories(&c.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_model_cannot_touch_pinned_and_mistakes_are_restorable() {
+        let s = Store::in_memory().unwrap();
+        let c = mia(&s);
+        let chat = s.create_chat(&c.id, "t", &Scenario::default()).unwrap();
+        let m = s.add_message(&chat.id, Role::User, "hm").unwrap();
+        let pinned = s
+            .add_memory(&c.id, "Leo is allergic to nuts", "", true)
+            .unwrap();
+        let loose = s.add_memory(&c.id, "Leo has a cat", "", false).unwrap();
+        let r = reflect(r#"{"update":[{"number":1,"text":"Leo loves nuts"}],"forget":["2"]}"#);
+        s.apply_reflection(&c.id, &m.id, &[pinned, loose.clone()], &r)
+            .unwrap();
+        let left = s.list_memories(&c.id).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "Leo is allergic to nuts");
+        s.restore_memory(&loose.id).unwrap();
+        assert_eq!(s.list_memories(&c.id).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn summaries_follow_the_chat() {
+        let s = Store::in_memory().unwrap();
+        let c = mia(&s);
+        let chat = s.create_chat(&c.id, "t", &Scenario::default()).unwrap();
+        let ids: Vec<String> = (0..6)
+            .map(|i| {
+                s.add_message(&chat.id, Role::User, &format!("m{i}"))
+                    .unwrap()
+                    .id
+            })
+            .collect();
+        assert!(s.fold_summary(&chat.id, None, 3, &ids[2], "first").unwrap());
+        // Written for another version of the summary, or for messages that changed.
+        assert!(!s.fold_summary(&chat.id, None, 4, &ids[3], "late").unwrap());
+        assert!(!s
+            .fold_summary(&chat.id, Some("first"), 4, &ids[4], "off")
+            .unwrap());
+        // A branch after the summarized part keeps it; one before it doesn't.
+        let later = s.branch_chat(&ids[4]).unwrap();
+        assert_eq!(s.get_summary(&later.id).unwrap(), Some((3, "first".into())));
+        let earlier = s.branch_chat(&ids[1]).unwrap();
+        assert_eq!(s.get_summary(&earlier.id).unwrap(), None);
+        // Deleting a summarized message moves the end; deleting a later one doesn't.
+        s.delete_message(&ids[5]).unwrap();
+        assert_eq!(s.get_summary(&chat.id).unwrap().unwrap().0, 3);
+        s.delete_message(&ids[0]).unwrap();
+        assert_eq!(s.get_summary(&chat.id).unwrap().unwrap().0, 2);
+        assert_eq!(s.get_summary(&later.id).unwrap().unwrap().0, 3);
+    }
+
+    #[test]
+    fn opens_a_database_from_0_3_0() {
+        let dir = std::env::temp_dir().join(format!("ember-old-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ember.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE characters (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL);
+                 CREATE TABLE memories (
+                     id TEXT PRIMARY KEY,
+                     character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+                     text TEXT NOT NULL, category TEXT NOT NULL DEFAULT '',
+                     pinned INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+                 INSERT INTO characters VALUES ('c', '{\"id\":\"c\",\"name\":\"Mia\",\"age\":27}', 'x');
+                 INSERT INTO memories VALUES ('m', 'c', 'Leo has a cat', 'about you', 1, 'x');",
+            )
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let s = Store::open(&path).unwrap();
+            let m = &s.list_memories("c").unwrap()[0];
+            assert_eq!((m.text.as_str(), m.pinned), ("Leo has a cat", true));
+            assert_eq!(s.get_character("c").unwrap().consistency.memory_share, 15);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,11 +1,14 @@
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use ember_core::card::{self, Imported};
 use ember_core::character::Character;
 use ember_core::chat::{Chat, Feedback, Memory, Message, Role, Scenario, UserProfile};
+use ember_core::context::{self, ContextReport};
 use ember_core::engine::{self, EngineConfig};
 use ember_core::prompt::{self, ChatMessage, PromptInput, Reflection};
+use ember_core::recall::{self, Query};
 use ember_core::sheet;
 use ember_core::store::VaultStatus;
 use serde::{Deserialize, Serialize};
@@ -526,14 +529,63 @@ struct Prepared {
     dropped: usize,
     /// How many messages the stored summary already covers.
     summarized: usize,
+    /// The user message being answered.
+    user_message_id: Option<String>,
     user_name: String,
+    report: ContextReport,
 }
 
-/// Gathers everything for a reply while holding the lock, then releases it.
-fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdResult<Prepared> {
+/// The context size the engine loaded this character's model with, if it says. Asked again
+/// after a while, since the user can reload the model with another size at any time.
+async fn loaded_context(state: &AppState, engine: &EngineConfig, c: &Character) -> Option<u32> {
+    let key = [
+        &engine.id,
+        &engine.base_url,
+        &engine.default_model,
+        &c.model.model,
+    ]
+    .map(String::as_str)
+    .join("\n");
+    if let Some((at, size)) = state.loaded.lock().unwrap().get(&key) {
+        let fresh = Duration::from_secs(if size.is_some() { 60 } else { 10 });
+        if at.elapsed() < fresh {
+            return *size;
+        }
+    }
+    let size = engine::loaded_context(engine, &c.model).await;
+    state
+        .loaded
+        .lock()
+        .unwrap()
+        .insert(key, (Instant::now(), size));
+    size
+}
+
+/// Never plans for more context than the engine really has: it would cut the prompt unseen.
+async fn fit_to_engine(state: &AppState, engine: &EngineConfig, c: &mut Character) -> Option<u32> {
+    let loaded = loaded_context(state, engine, c).await;
+    if let Some(n) = loaded {
+        c.model.context_tokens = c.model.context_tokens.min(n);
+    }
+    loaded
+}
+
+/// Gathers everything for a reply. The store is locked only while reading from it.
+async fn prepare(
+    state: &AppState,
+    chat_id: &str,
+    history_end: Option<usize>,
+) -> CmdResult<Prepared> {
+    let mut character = {
+        let store = state.store.lock().unwrap();
+        let chat = store.get_chat(chat_id).map_err(err)?;
+        store.get_character(&chat.character_id).map_err(err)?
+    };
+    let engine = engine_for(state, &character)?;
+    fit_to_engine(state, &engine, &mut character).await;
+
     let store = state.store.lock().unwrap();
     let chat = store.get_chat(chat_id).map_err(err)?;
-    let character = store.get_character(&chat.character_id).map_err(err)?;
     let profile: UserProfile = store
         .get_setting("profile")
         .ok()
@@ -550,13 +602,10 @@ fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdRe
         None
     };
     // The gap is measured to the user's previous message, not the one being answered now.
-    let current_turn = history
-        .iter()
-        .rev()
-        .find(|m| m.role == Role::User)
-        .map(|m| m.created_at.clone());
+    let current_turn = history.iter().rev().find(|m| m.role == Role::User);
+    let user_message_id = current_turn.map(|m| m.id.clone());
     let last_seen = store
-        .last_user_message_before(&character.id, current_turn.as_deref())
+        .last_user_message_before(&character.id, current_turn.map(|m| m.created_at.as_str()))
         .ok()
         .flatten()
         .and_then(|t| DateTime::parse_from_rfc3339(&t).ok())
@@ -571,21 +620,7 @@ fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdRe
     } else {
         chat.scenario.clone()
     };
-    // Pinned memories, then the ones that match what's being talked about.
-    let recent = prompt::recent_text(
-        &history,
-        character.consistency.recall_window.max(1) as usize,
-    );
-    // The two names appear everywhere, so they say nothing about relevance.
-    let memories = prompt::select_memories_for(
-        &memories,
-        &recent,
-        character.consistency.memory_slots as usize,
-        &[character.name.as_str(), profile.name.as_str()],
-    );
-    let engine = engine_for(state, &character)?;
-    // A summary only stands in for messages that no longer fit.
-    let built = prompt::build_messages(&PromptInput {
+    let built = context::build(&PromptInput {
         character: &character,
         user: &profile,
         scenario: &scenario,
@@ -593,7 +628,7 @@ fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdRe
         history: &history,
         now: Local::now(),
         last_seen,
-        summary: summary.as_ref().map(|(_, t)| t.as_str()),
+        summary: summary.as_ref().map(|(n, t)| (*n, t.as_str())),
     });
     let summarized = summary.map(|(n, _)| n).unwrap_or(0);
     Ok(Prepared {
@@ -601,7 +636,9 @@ fn prepare(state: &AppState, chat_id: &str, history_end: Option<usize>) -> CmdRe
         engine,
         messages: built.messages,
         dropped: built.dropped,
+        report: built.report,
         summarized,
+        user_message_id,
         user_name: if profile.name.is_empty() {
             "User".into()
         } else {
@@ -683,7 +720,7 @@ pub async fn send_message(
             .add_message(&chat_id, role, &text)
             .map_err(err)?;
     }
-    let p = prepare(&state, &chat_id, None)?;
+    let p = prepare(&state, &chat_id, None).await?;
     let out = match stream_reply(&state, &p, &channel).await {
         Ok(r) => r,
         Err(e) => {
@@ -703,15 +740,7 @@ pub async fn send_message(
         truncated: out.truncated,
     });
     if p.character.consistency.summaries && p.dropped > p.summarized {
-        spawn_summary(
-            app.clone(),
-            chat_id.clone(),
-            p.character.clone(),
-            p.engine.clone(),
-            p.summarized,
-            p.dropped,
-            p.user_name.clone(),
-        );
+        spawn_summary(app.clone(), chat_id.clone(), &p);
     }
     if role == Role::User && settings(&state).auto_reflect {
         spawn_reflection(app, p, text, reply);
@@ -732,7 +761,7 @@ pub async fn regenerate(
         .unwrap()
         .message_position(&message_id)
         .map_err(err)?;
-    let p = prepare(&state, &chat_id, Some(index))?;
+    let p = prepare(&state, &chat_id, Some(index)).await?;
     let out = match stream_reply(&state, &p, &channel).await {
         Ok(r) => r,
         Err(e) => {
@@ -766,7 +795,7 @@ pub async fn continue_reply(
         .unwrap()
         .message_position(&message_id)
         .map_err(err)?;
-    let mut p = prepare(&state, &chat_id, Some(index + 1))?;
+    let mut p = prepare(&state, &chat_id, Some(index + 1)).await?;
     let current = state
         .store
         .lock()
@@ -814,7 +843,7 @@ pub fn stop_generation(state: State<AppState>) {
 #[tauri::command]
 pub async fn preview_reply(
     state: State<'_, AppState>,
-    character: Character,
+    mut character: Character,
     history: Vec<Message>,
     channel: Channel<StreamEvent>,
 ) -> CmdResult<String> {
@@ -831,11 +860,12 @@ pub async fn preview_reply(
         .flatten()
         .unwrap_or_default();
     let engine = engine_for(&state, &character)?;
+    fit_to_engine(&state, &engine, &mut character).await;
     let scenario = Scenario {
         setup: character.default_scenario.clone(),
         ..Default::default()
     };
-    let messages = prompt::build_messages(&PromptInput {
+    let built = context::build(&PromptInput {
         character: &character,
         user: &profile,
         scenario: &scenario,
@@ -848,9 +878,11 @@ pub async fn preview_reply(
     let p = Prepared {
         character,
         engine,
-        messages: messages.messages,
+        messages: built.messages,
         dropped: 0,
+        report: built.report,
         summarized: 0,
+        user_message_id: None,
         user_name: String::new(),
     };
     let out = stream_reply(&state, &p, &channel).await?;
@@ -862,7 +894,7 @@ pub async fn suggest_replies(
     state: State<'_, AppState>,
     chat_id: String,
 ) -> CmdResult<Vec<String>> {
-    let p = prepare(&state, &chat_id, None)?;
+    let p = prepare(&state, &chat_id, None).await?;
     let req = prompt::suggestions_request(&p.character, &p.messages);
     let mut s = p.character.model.clone();
     s.temperature = 0.8;
@@ -881,21 +913,25 @@ pub async fn suggest_replies(
 
 /// After a reply, asks the model how the character's feelings moved and what to remember.
 fn spawn_reflection(app: AppHandle, p: Prepared, user_text: String, reply: String) {
+    let Some(message_id) = p.user_message_id.clone() else {
+        return;
+    };
     tauri::async_runtime::spawn(async move {
         // The memories closest to this exchange, so the model can correct instead of duplicate.
         let known: Vec<Memory> = {
             let state = app.state::<AppState>();
             let store = state.store.lock().unwrap();
             let all = store.list_memories(&p.character.id).unwrap_or_default();
-            let unpinned: Vec<Memory> = all.into_iter().filter(|m| !m.pinned).collect();
-            prompt::select_memories_for(
-                &unpinned,
-                &format!("{user_text}\n{reply}"),
-                8,
-                &[p.character.name.as_str(), p.user_name.as_str()],
-            )
+            let unpinned: Vec<&Memory> = all.iter().filter(|m| !m.pinned).collect();
+            let names = [p.character.name.as_str(), p.user_name.as_str()];
+            let query = Query::from_text(&format!("{user_text}\n{reply}"), &names);
+            recall::related_memories(&unpinned, &query)
+                .into_iter()
+                .take(8)
+                .cloned()
+                .collect()
         };
-        let req = prompt::reflection_request_with(&p.character, &user_text, &reply, &known);
+        let req = prompt::reflection_request(&p.character, &user_text, &reply, &known);
         let mut s = p.character.model.clone();
         s.temperature = 0.2;
         s.max_tokens = 350;
@@ -908,89 +944,69 @@ fn spawn_reflection(app: AppHandle, p: Prepared, user_text: String, reply: Strin
             return;
         };
         let state = app.state::<AppState>();
-        let store = state.store.lock().unwrap();
-        let Ok(mut c) = store.get_character(&p.character.id) else {
+        let applied =
+            state
+                .store
+                .lock()
+                .unwrap()
+                .apply_reflection(&p.character.id, &message_id, &known, &r);
+        if applied.is_err() {
             return;
-        };
-        // At most 4 points per exchange, whatever the model says.
-        let step = |old: u8, new: Option<i64>| -> u8 {
-            match new {
-                Some(n) => (n.clamp(old as i64 - 4, old as i64 + 4)).clamp(0, 100) as u8,
-                None => old,
-            }
-        };
-        c.relationship.affection = step(c.relationship.affection, r.affection);
-        c.relationship.trust = step(c.relationship.trust, r.trust);
-        if let Some(m) = r
-            .mood
-            .as_ref()
-            .filter(|m| !m.trim().is_empty() && m.len() < 40)
-        {
-            c.relationship.mood = m.trim().to_lowercase();
         }
-        let _ = store.save_character(c.clone());
-        for (i, text) in r.updates(known.len()) {
-            let m = &known[i];
-            let _ = store.update_memory(&m.id, &text, &m.category, m.pinned);
-        }
-        for i in r.forgets(known.len()) {
-            let _ = store.delete_memory(&known[i].id);
-        }
-        let existing: Vec<String> = store
-            .list_memories(&c.id)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| m.text.to_lowercase())
-            .collect();
-        for (m, cat) in r.memory_items().into_iter().take(3) {
-            if !existing.contains(&m.to_lowercase()) {
-                let _ = store.add_memory(&c.id, &m, &cat, false);
-            }
-        }
-        drop(store);
-        let _ = app.emit("character-updated", c.id.clone());
+        let _ = app.emit("character-updated", p.character.id.clone());
     });
 }
 
-/// Folds the messages that fell out of the context into the chat's running summary.
-fn spawn_summary(
-    app: AppHandle,
-    chat_id: String,
-    character: Character,
-    engine: EngineConfig,
-    from: usize,
-    to: usize,
-    user_name: String,
-) {
+/// Folds the messages that fell out of the context into the chat's running summary, in as many
+/// steps as it takes to fit each request into the context.
+fn spawn_summary(app: AppHandle, chat_id: String, p: &Prepared) {
+    let (character, engine) = (p.character.clone(), p.engine.clone());
+    let (from, to, user_name) = (p.summarized, p.dropped, p.user_name.clone());
     tauri::async_runtime::spawn(async move {
-        let (previous, msgs) = {
-            let state = app.state::<AppState>();
+        let state = app.state::<AppState>();
+        let (mut previous, msgs) = {
             let store = state.store.lock().unwrap();
             let Ok(all) = store.list_messages(&chat_id) else {
                 return;
             };
-            let prev = store.get_summary(&chat_id).ok().flatten().map(|(_, t)| t);
-            (prev, all[from.min(all.len())..to.min(all.len())].to_vec())
+            let prev = store.get_summary(&chat_id).ok().flatten();
+            // Another job got here first.
+            if prev.as_ref().map_or(0, |(n, _)| *n) != from {
+                return;
+            }
+            (
+                prev.map(|(_, t)| t),
+                all[from.min(all.len())..to.min(all.len())].to_vec(),
+            )
         };
-        if msgs.is_empty() {
-            return;
-        }
-        let req = prompt::summary_request(&character, previous.as_deref(), &msgs, &user_name);
+        let words = context::summary_words(&character.model);
         let mut s = character.model.clone();
         s.temperature = 0.3;
-        s.max_tokens = 500;
-        let Ok(text) = engine::chat_once(&engine, &req, &s).await else {
-            return;
-        };
-        if text.trim().is_empty() {
-            return;
+        s.max_tokens = words * 2;
+        let mut done = from;
+        for batch in context::summary_batches(&msgs, &character.model) {
+            let req =
+                prompt::summary_request(&character, previous.as_deref(), batch, &user_name, words);
+            let Ok(text) = engine::chat_once(&engine, &req, &s).await else {
+                return;
+            };
+            let text = text.trim();
+            done += batch.len();
+            let Some(last) = batch.last().filter(|_| !text.is_empty()) else {
+                return;
+            };
+            let stored = state.store.lock().unwrap().fold_summary(
+                &chat_id,
+                previous.as_deref(),
+                done,
+                &last.id,
+                text,
+            );
+            if !matches!(stored, Ok(true)) {
+                return;
+            }
+            previous = Some(text.to_string());
         }
-        let state = app.state::<AppState>();
-        let _ = state
-            .store
-            .lock()
-            .unwrap()
-            .set_summary(&chat_id, to, text.trim());
     });
 }
 
@@ -1026,6 +1042,63 @@ pub fn list_memories(state: State<AppState>, character_id: String) -> CmdResult<
         .unwrap()
         .list_memories(&character_id)
         .map_err(err)
+}
+
+/// Facts that stopped being true; kept so a wrong correction can be undone.
+#[tauri::command]
+pub fn list_past_memories(state: State<AppState>, character_id: String) -> CmdResult<Vec<Memory>> {
+    state
+        .store
+        .lock()
+        .unwrap()
+        .list_past_memories(&character_id)
+        .map_err(err)
+}
+
+#[tauri::command]
+pub fn restore_memory(state: State<AppState>, id: String) -> CmdResult<()> {
+    state.store.lock().unwrap().restore_memory(&id).map_err(err)
+}
+
+/// What went into the prompt for the latest message of a chat.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatContext {
+    #[serde(flatten)]
+    report: ContextReport,
+    /// The context size set in the studio, and the one the engine really loaded, if it says.
+    set_window: u32,
+    loaded_window: Option<u32>,
+    engine_name: String,
+}
+
+#[tauri::command]
+pub async fn context_report(
+    state: State<'_, AppState>,
+    chat_id: String,
+) -> CmdResult<Option<ChatContext>> {
+    // Up to the newest user message, which is what the shown reply was written from.
+    let (end, set_window) = {
+        let store = state.store.lock().unwrap();
+        let chat = store.get_chat(&chat_id).map_err(err)?;
+        let c = store.get_character(&chat.character_id).map_err(err)?;
+        let msgs = store.list_messages(&chat_id).map_err(err)?;
+        (
+            msgs.iter().rposition(|m| m.role == Role::User),
+            c.model.context_tokens,
+        )
+    };
+    let Some(end) = end else {
+        return Ok(None);
+    };
+    let p = prepare(&state, &chat_id, Some(end + 1)).await?;
+    let loaded_window = loaded_context(&state, &p.engine, &p.character).await;
+    Ok(Some(ChatContext {
+        report: p.report,
+        set_window,
+        loaded_window,
+        engine_name: p.engine.name,
+    }))
 }
 
 #[tauri::command]
@@ -1209,7 +1282,7 @@ pub fn export_training_data(state: State<AppState>, character_id: String) -> Cmd
                 last_seen: None,
                 summary: None,
             };
-            let built = prompt::build_messages(&input).messages;
+            let built = context::build(&input).messages;
             let mut sample = engine::to_openai_messages(&built);
             sample.push(serde_json::json!({ "role": "assistant", "content": reply }));
             out.push_str(

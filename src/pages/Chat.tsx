@@ -3,6 +3,7 @@ import ReactMarkdown from "react-markdown";
 import type { View } from "../App";
 import Avatar from "../components/Avatar";
 import ScenarioPicker from "../components/ScenarioPicker";
+import ContextPanel from "../components/ContextPanel";
 import MemoryPanel from "../components/MemoryPanel";
 import { api, errorText, onCharacterUpdated } from "../lib/api";
 import type { AppSettings, Character, Chat, Message, Role, Scenario } from "../lib/types";
@@ -41,6 +42,7 @@ export default function ChatPage({
   const [chatId, setChatId] = useState<string | undefined>(initialChat);
   const [messages, setMessages] = useState<Message[]>([]);
   const [memoryTick, setMemoryTick] = useState(0);
+  const [usedMemories, setUsedMemories] = useState<string[]>([]);
   const [ratings, setRatings] = useState<Record<string, number>>({});
   const [noting, setNoting] = useState<{ id: string; text: string } | null>(null);
   const [mode, setMode] = useState<Mode>("user");
@@ -297,9 +299,10 @@ export default function ChatPage({
   }
 
   async function rewind(m: Message) {
-    if (!window.confirm("Delete this message and everything after it?")) return;
+    if (!window.confirm("Delete this message and everything after it? What was learned from those messages is forgotten too.")) return;
     await api.rewindTo(m.id);
     setMessages(await api.listMessages(chatId!));
+    setMemoryTick((t) => t + 1);
   }
 
   async function branch(m: Message) {
@@ -480,7 +483,14 @@ export default function ChatPage({
         <div className="muted small">{cap(character.relationship.stage)}</div>
 
         <StoryPanel chatId={chatId} refreshKey={messages.length} />
-        <MemoryPanel characterId={characterId} name={character.name.split(" ")[0]} refreshKey={memoryTick} />
+        <ContextPanel
+          chatId={chatId}
+          name={character.name.split(" ")[0]}
+          refreshKey={`${messages.length}-${memoryTick}`}
+          paused={busy}
+          onLoad={setUsedMemories}
+        />
+        <MemoryPanel characterId={characterId} name={character.name.split(" ")[0]} refreshKey={memoryTick} used={usedMemories} />
       </aside>
 
       {picking && (
