@@ -94,7 +94,9 @@ share. Off until you turn it on. The code is in `Cinder/Remote/`.
 - The chat and the API key travel over plain HTTP: anyone who can read the network's
   traffic can read both. Use it only on networks you trust.
 - An API key (LM Studio can require one) is kept in the Keychain with the scheme, host
-  and port it was used at, and is never sent to another. Changing the address clears it.
+  and port it was used at, and is never sent to another. Changing the address clears it;
+  a key typed into an empty field stays until its first use. Emptying the field also
+  removes the saved key.
 - **That tie is not proof of identity.** Cinder can't tell which machine answers at an
   address. If another computer gets the same IP or `.local` name, on this network or a
   different one, it receives the chat and the key. Closing that gap needs encryption
@@ -103,12 +105,18 @@ share. Off until you turn it on. The code is in `Cinder/Remote/`.
   flight at once and keeps the conversation. What was already sent can't be taken back,
   and the server decides when it stops working on it.
 - A disconnected chat stays on screen and continues only with the same model at the same
-  address. Choosing another model starts a new chat, so the old one isn't sent to it.
+  address. Choosing another model starts a new chat, so the old one isn't sent to it. A
+  model that fails to load leaves the last chat in place for the model it belongs to.
 - A regenerated reply replaces the old one only if it finishes, or if you stop it after
   some text arrived.
 - Only local addresses are accepted: private IPv4 ranges, `.local` names and
-  single-label names. The App Transport Security exceptions in `project.yml` list the
-  same ranges. Redirects are refused, and the app says so.
+  single-word names. The App Transport Security exceptions in `project.yml` list the
+  same ranges.
+- **A single-word name (`nas`) isn't proof of a local computer.** The network's DNS
+  decides where it leads: a search domain or a dotless domain can take it outside, chat
+  and key included. An IP address or a `.local` name is the safer choice.
+- Redirects are meant to be refused, and the app says so when one arrives. Whether
+  URLSession really calls the delegate that refuses them is not verified (next section).
 - iOS asks for the local network permission on the first connection. The simulator
   doesn't have that permission, so test it on a device.
 - No discovery yet: you type the address. The reply stops if Cinder leaves the screen.
@@ -118,8 +126,18 @@ share. Off until you turn it on. The code is in `Cinder/Remote/`.
 `swift test` in this folder checks that code, the chat session and the connection logic
 on a Mac or Linux, with a scripted transport in place of the network and stubs for
 llama.cpp and the device numbers (`Tests/Stubs`): no server, no sockets. `Package.swift`
-is only for this. It does not cover `HTTPTransport`, the Keychain (`ComputerKey`) or the
-screens, which need iOS.
+is only for this. `scripts/check-protections.py` removes the main protections one at a
+time in a temporary copy and expects the tests to fail each time.
+
+Not verified yet, because it needs a build for iOS and a real device:
+
+- `HTTPTransport`, the Keychain (`ComputerKey`) and the screens: no test builds them.
+- Redirects: the tests call the delegate by hand. That URLSession finds it (its
+  signature and selector) and that no request follows a real 3xx is unproven.
+- Cancelling: the tests prove the order of opening, cancelling and closing with a fake
+  session, not that URLSession ends a real request at once or never fails in between.
+- The local network permission, plain HTTP to a local address, and what the screens do
+  when switching tabs or clearing the key field.
 
 ## Known limits of the proof
 

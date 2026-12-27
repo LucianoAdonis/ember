@@ -5,8 +5,9 @@ import XCTest
 final class ChatSessionTests: XCTestCase {
     private let base = try! RemoteAddress.baseURL(from: "192.168.1.20", server: .lmStudio)
     private let local = ModelFile(url: URL(fileURLWithPath: "/made-up/local.gguf"))
+    private let otherLocal = ModelFile(url: URL(fileURLWithPath: "/made-up/other.gguf"))
 
-    override func setUp() async throws { clean(); AppSettings.setComputerEnabled(true) }
+    override func setUp() async throws { clean(); LocalScript.shared.reset(); AppSettings.setComputerEnabled(true) }
     override func tearDown() async throws { clean() }
     private func clean() {
         for key in [AppSettings.offlineKey, AppSettings.computerKey] { UserDefaults.standard.removeObject(forKey: key) }
@@ -155,47 +156,170 @@ final class ChatSessionTests: XCTestCase {
         XCTAssertEqual(texts(session), [])
     }
 
-    /// Use, then Load, while the last reply is still stopping: the last choice wins, alone.
-    func testSwitchingQuicklyLeavesOneModel() async throws {
-        for _ in 0..<5 {
-            let session = await session()
-            await session.load(local)
-            XCTAssertTrue(session.send("hi"))
-            try await eventually { session.messages.last?.text == "local" }
-            let use = Task { await session.use(model()) }
-            try await Task.sleep(for: .milliseconds(5))
-            let load = Task { await session.load(local) }
-            await use.value
-            await load.value
+    /// A local reply that was told to stop and hasn't yet; what a switch has to wait for.
+    private func busyWithALocalReply() async throws -> ChatSession {
+        let session = await session(replying("One"))
+        await session.load(local)
+        XCTAssertTrue(session.send("hi"))
+        try await eventually { session.messages.last?.text == "local" }
+        LocalScript.shared.holdsStop = true
+        return session
+    }
+
+    /// Starts a switch and returns once it is waiting for the reply to end.
+    private func waiting(_ work: @escaping @MainActor () async -> Void) async throws -> Task<Void, Never> {
+        let stops = LocalScript.shared.stops
+        let task = Task { await work() }
+        try await eventually { LocalScript.shared.stops > stops }
+        return task
+    }
+
+    private func release(_ tasks: Task<Void, Never>...) async {
+        LocalScript.shared.releaseStops()
+        for task in tasks { await task.value }
+    }
+
+    func testUseThenLoadLeavesTheLocalModelAlone() async throws {
+        let session = try await busyWithALocalReply()
+        let use = try await waiting { await session.use(self.model()) }
+        let load = try await waiting { await session.load(self.local) }
+        await release(use, load)
+        XCTAssertNotNil(session.engine)
+        XCTAssertNil(session.remote)
+        XCTAssertEqual(session.activeModelName, "local")
+        XCTAssertEqual(session.chatOwner, .device(local.url))
+    }
+
+    func testTheLastOfTwoUsesWins() async throws {
+        let session = try await busyWithALocalReply()
+        let one = try await waiting { await session.use(self.model("one")) }
+        let two = try await waiting { await session.use(self.model("two")) }
+        await release(one, two)
+        XCTAssertNil(session.engine)
+        XCTAssertEqual(session.remote?.model.name, "two")
+        XCTAssertEqual(session.chatOwner, .computer(base, model: "two"))
+    }
+
+    func testAKeyAcceptedDuringASwitchIsTheOneUsed() async throws {
+        let one = replying("One")
+        let session = await session(one)
+        await session.load(local)
+        session.send("hi")
+        try await eventually { session.messages.last?.text == "local" }
+        LocalScript.shared.holdsStop = true
+        let use = try await waiting { await session.use(self.model(key: "old")) }
+        session.keyChanged(to: RemoteKey("new", for: base), at: base)
+        await release(use)
+        XCTAssertEqual(session.remote?.model.key?.value, "new")
+        session.send("first")
+        try await eventually { !session.isGenerating }
+        XCTAssertEqual(one.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer new")
+    }
+
+    func testAKeyOfAnotherAddressDoesNotTouchASwitch() async throws {
+        let session = try await busyWithALocalReply()
+        let other = try RemoteAddress.baseURL(from: "192.168.1.21", server: .lmStudio)
+        let use = try await waiting { await session.use(self.model(key: "old")) }
+        session.keyChanged(to: RemoteKey("elsewhere", for: other), at: other)
+        await release(use)
+        XCTAssertEqual(session.remote?.model.key?.value, "old")
+    }
+
+    func testTurningOffDuringASwitchLeavesTheComputerUnused() async throws {
+        for backOn in [false, true] {
+            LocalScript.shared.reset()
+            AppSettings.setComputerEnabled(true)
+            let session = try await busyWithALocalReply()
+            let use = try await waiting { await session.use(self.model()) }
+            AppSettings.setComputerEnabled(false)
+            await session.disconnectComputer()
+            AppSettings.setComputerEnabled(backOn)
+            await release(use)
+            XCTAssertNil(session.remote, "back on: \(backOn)")
             XCTAssertNotNil(session.engine)
-            XCTAssertNil(session.remote)
-            XCTAssertEqual(session.activeModelName, "local")
+            XCTAssertEqual(texts(session), ["hi", "local"])
         }
     }
 
     func testUseDuringALoadIsRefused() async throws {
-        let session = await session()
-        let load = Task { await session.load(local) }
-        try await eventually { session.loadingModel != nil }
+        let session = try await busyWithALocalReply()
+        let load = try await waiting { await session.load(self.local) }
         await session.use(model())
-        await load.value
+        XCTAssertNil(session.remote)
+        await release(load)
         XCTAssertNil(session.remote)
         XCTAssertNotNil(session.engine)
     }
 
-    func testTurningOffDuringASwitchLeavesTheComputerUnused() async throws {
-        let session = await session()
+    // MARK: A load that fails
+
+    func testAFailedLoadKeepsTheComputersChat() async throws {
+        let again = replying("Two")
+        let session = await session(replying("One"), again)
+        session.send("first")
+        try await eventually { !session.isGenerating }
+        LocalScript.shared.failsToLoad = true
         await session.load(local)
-        session.send("hi")
-        try await eventually { session.messages.last?.text == "local" }
-        let use = Task { await session.use(model()) }
-        try await Task.sleep(for: .milliseconds(5))
-        AppSettings.setComputerEnabled(false)
-        await session.disconnectComputer()
-        await use.value
-        XCTAssertNil(session.remote)
-        XCTAssertNotNil(session.engine)
-        XCTAssertEqual(session.messages.first?.text, "hi")
+        XCTAssertNil(session.activeModelName)
+        XCTAssertNotNil(session.lastError)
+        XCTAssertEqual(texts(session), ["first", "One"])
+        await session.use(model())
+        session.send("second")
+        try await eventually { !session.isGenerating }
+        XCTAssertEqual(texts(session), ["first", "One", "second", "Two"])
+    }
+
+    func testAFailedLoadKeepsALocalChatForItsOwnModel() async throws {
+        LocalScript.shared.finishes = true
+        let session = ChatSession(transport: TransportQueue())
+        await session.load(local)
+        session.send("private")
+        try await eventually { !session.isGenerating }
+        LocalScript.shared.failsToLoad = true
+        await session.load(otherLocal)
+        XCTAssertEqual(texts(session), ["private", "local"])
+        LocalScript.shared.failsToLoad = false
+        await session.load(local)
+        XCTAssertEqual(texts(session), ["private", "local"])
+        await session.load(otherLocal)
+        XCTAssertEqual(texts(session), [])
+    }
+
+    // MARK: Replies without text
+
+    func testAFailedSendLeavesNoEmptyReplyAndCanBeTriedAgain() async throws {
+        let session = await session(replying("", status: 401), replying("One"))
+        session.send("first")
+        try await eventually { !session.isGenerating }
+        XCTAssertEqual(texts(session), ["first"])
+        XCTAssertEqual(session.lastError, RemoteError.keyRefused.localizedDescription)
+        session.regenerate()
+        try await eventually { !session.isGenerating }
+        XCTAssertEqual(texts(session), ["first", "One"])
+    }
+
+    func testABlankRegenerateBringsTheReplyBack() async throws {
+        let session = await session(replying("One"), replying(" \\n "))
+        session.send("first")
+        try await eventually { !session.isGenerating }
+        session.regenerate()
+        try await eventually { !session.isGenerating }
+        XCTAssertEqual(texts(session), ["first", "One"])
+        XCTAssertNotNil(session.lastError)
+    }
+
+    /// An earlier Stop must not make a later interruption look like the person's choice.
+    func testAnOldStopDoesNotCountForTheNextReply() async throws {
+        let session = await session(replying("One", finished: false), replying("Tw", finished: false))
+        session.send("first")
+        try await eventually { session.messages.last?.text == "One" }
+        session.stopGenerating()
+        try await eventually { !session.isGenerating }
+        session.regenerate()
+        try await eventually { session.messages.last?.text == "Tw" }
+        AppSettings.setOffline(true)
+        try await eventually { !session.isGenerating }
+        XCTAssertEqual(texts(session), ["first", "One"])
     }
 
     func testSendRightAfterStopWaitsForTheOldReply() async throws {

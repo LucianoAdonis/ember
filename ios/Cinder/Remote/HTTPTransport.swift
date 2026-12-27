@@ -21,11 +21,13 @@ struct HTTPTransport: RemoteTransport {
         // The server may load the model and read a long chat before its first byte.
         config.timeoutIntervalForRequest = 300
         let session = Self.session(config)
-        defer { session.invalidateAndCancel() }
-        try await withTaskCancellationHandler {
+        try await StreamLifetime.run {
             let (bytes, response) = try await session.bytes(for: request)
-            try await read((response as? HTTPURLResponse)?.statusCode ?? 0, bytes)
-        } onCancel: {
+            let task = bytes.task
+            return (((response as? HTTPURLResponse)?.statusCode ?? 0, bytes), { task.cancel() })
+        } read: { status, bytes in
+            try await read(status, bytes)
+        } close: {
             session.invalidateAndCancel()
         }
     }

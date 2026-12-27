@@ -34,6 +34,8 @@ final class ComputerConnection {
         set {
             guard newValue != key.text else { return }
             key.text = newValue
+            // Emptying the field removes the saved key too, or it would come back by itself.
+            if newValue.isEmpty, let url, keys.load()?.belongs(to: url) == true { keys.save(nil) }
             // The list was read with the old key; the new one needs its own Connect.
             cancel()
             forget()
@@ -68,7 +70,8 @@ final class ComputerConnection {
         key.addressChanged(to: url, saved: keys.load())
     }
 
-    func connect() {
+    @discardableResult
+    func connect() -> Task<Void, Never>? {
         cancel()
         forget()
         let url: URL
@@ -76,13 +79,13 @@ final class ComputerConnection {
             url = try RemoteAddress.baseURL(from: address, server: server)
         } catch {
             problem = error.localizedDescription
-            return
+            return nil
         }
         let used = key.key(for: url)
         let transport = transport
         let id = attempts
         connecting = true
-        attempt = Task {
+        let task = Task {
             let result: Result<[String], Error>
             do {
                 result = .success(try await RemoteEngine.models(baseURL: url, key: used, transport: transport))
@@ -103,6 +106,8 @@ final class ComputerConnection {
                 problem = RemoteEngine.message(for: error)
             }
         }
+        attempt = task
+        return task
     }
 
     /// Ends the attempt under way, if any, and its request.

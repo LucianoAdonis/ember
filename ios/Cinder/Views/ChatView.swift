@@ -25,7 +25,7 @@ struct ChatView: View {
                 if session.activeModelName != nil {
                     inputBar
                 } else {
-                    Text("Disconnected. To continue this chat, use the same model again in Models > On your computer. Choosing another model starts a new chat.")
+                    Text(howToContinue)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .padding()
@@ -44,6 +44,19 @@ struct ChatView: View {
         .sheet(isPresented: $showSettings) { ChatSettingsView() }
     }
 
+    /// Under a chat whose model is not in use.
+    private var howToContinue: String {
+        if let model = session.loadingModel { return "Loading \(model.name)…" }
+        switch session.chatOwner {
+        case .computer(_, let name):
+            return "Disconnected. To continue this chat, use \(name) again in Models > On your computer. Choosing another model starts a new chat."
+        case .device(let url):
+            return "No model is loaded. To continue this chat, load \(url.deletingPathExtension().lastPathComponent) again in Models. Choosing another model starts a new chat."
+        case nil:
+            return "Choose a model in Models to start a chat."
+        }
+    }
+
     private var messageList: some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -54,6 +67,11 @@ struct ChatView: View {
                     }
                     if session.activeModelName != nil, !session.isGenerating, session.messages.last?.role == .assistant {
                         Button("Regenerate", systemImage: "arrow.clockwise") { session.regenerate() }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                    }
+                    if session.activeModelName != nil, !session.isGenerating, session.messages.last?.role == .user {
+                        Button("Try Again", systemImage: "arrow.clockwise") { session.regenerate() }
                             .font(.caption)
                             .buttonStyle(.bordered)
                     }

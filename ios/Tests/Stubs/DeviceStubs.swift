@@ -30,7 +30,47 @@ enum DeviceMetrics {
 
 extension UInt64 { var byteString: String { "\(self) B" } }
 
-/// A model on the device that writes "local", then waits and is slow to stop.
+/// What the models on the device do next. Tests set it instead of sleeping.
+final class LocalScript: @unchecked Sendable {
+    static let shared = LocalScript()
+    private let lock = NSLock()
+    private var _failsToLoad = false, _finishes = false, _holdsStop = false
+    private var _stops = 0
+    private var _sent: [[ChatTurn]] = []
+    private var held: [() -> Void] = []
+
+    var failsToLoad: Bool { get { lock.withLock { _failsToLoad } } set { lock.withLock { _failsToLoad = newValue } } }
+    /// Replies end by themselves; otherwise they wait to be stopped.
+    var finishes: Bool { get { lock.withLock { _finishes } } set { lock.withLock { _finishes = newValue } } }
+    /// A stopped reply ends only at `releaseStops()`, as while a long prompt is being read.
+    var holdsStop: Bool { get { lock.withLock { _holdsStop } } set { lock.withLock { _holdsStop = newValue } } }
+    var stops: Int { lock.withLock { _stops } }
+    /// The turns of every request to a model on the device.
+    var sent: [[ChatTurn]] { lock.withLock { _sent } }
+
+    func reset() {
+        lock.withLock { (_failsToLoad, _finishes, _holdsStop, _stops, _sent, held) = (false, false, false, 0, [], []) }
+    }
+    func record(_ turns: [ChatTurn]) { lock.withLock { _sent.append(turns) } }
+    func stopped(_ end: @escaping () -> Void) {
+        let now = lock.withLock { () -> Bool in
+            _stops += 1
+            if _holdsStop { held.append(end) }
+            return !_holdsStop
+        }
+        if now { end() }
+    }
+    func releaseStops() {
+        let ends = lock.withLock { () -> [() -> Void] in
+            defer { held = [] }
+            _holdsStop = false
+            return held
+        }
+        ends.forEach { $0() }
+    }
+}
+
+/// A model on the device that answers "local", as `LocalScript` says.
 final class LlamaEngine: @unchecked Sendable {
     let report: LoadReport
     private let lock = NSLock()
@@ -41,27 +81,32 @@ final class LlamaEngine: @unchecked Sendable {
                             batchSize: 0, threads: 0, options: options, chatTemplate: nil, usesFallbackTemplate: false)
     }
 
+    struct LoadFailed: Error {}
+
     static func load(path: String, options: LoadOptions) throws -> LlamaEngine {
-        Thread.sleep(forTimeInterval: 0.02)
+        if LocalScript.shared.failsToLoad { throw LoadFailed() }
         return LlamaEngine(options: options)
     }
 
     func generate(messages: [ChatTurn], params: SamplingParams) -> AsyncThrowingStream<GenerationEvent, Error> {
+        LocalScript.shared.record(messages)
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: GenerationEvent.self)
         lock.withLock { reply = continuation }
         continuation.yield(.text("local"))
+        if LocalScript.shared.finishes { Self.end(continuation, .endOfTurn) }
         return stream
     }
 
     func stop() {
-        let reply = lock.withLock { self.reply }
-        Task {
-            try? await Task.sleep(for: .milliseconds(50))
-            reply?.yield(.finished(GenerationStats(
-                promptTokens: 0, promptTokensEvaluated: 0, promptSeconds: 0, generatedTokens: 1,
-                generationSeconds: 0, droppedTurns: 0, stopReason: .cancelled)))
-            reply?.finish()
-        }
+        guard let reply = lock.withLock({ self.reply }) else { return }
+        LocalScript.shared.stopped { Self.end(reply, .cancelled) }
+    }
+
+    private static func end(_ reply: AsyncThrowingStream<GenerationEvent, Error>.Continuation, _ reason: StopReason) {
+        reply.yield(.finished(GenerationStats(
+            promptTokens: 0, promptTokensEvaluated: 0, promptSeconds: 0, generatedTokens: 1,
+            generationSeconds: 0, droppedTurns: 0, stopReason: reason)))
+        reply.finish()
     }
 
     func reset() async {}

@@ -23,7 +23,7 @@ final class ComputerConnectionTests: XCTestCase {
         let keys = keys
         let connection = ComputerConnection(transport: transport, keys: KeyStore(load: { keys.saved }, save: { keys.saved = $0; keys.saves += 1 }))
         connection.address = address
-        connection.keyText = key
+        if !key.isEmpty { connection.keyText = key }
         return connection
     }
 
@@ -73,12 +73,11 @@ final class ComputerConnectionTests: XCTestCase {
         for status in [200, 401] {
             let late = ScriptedTransport(status: status, body: modelList("old"), late: true)
             let connection = connection(late, key: "key-one")
-            connection.connect()
+            let attempt = connection.connect()
             try await eventually { !late.requests.isEmpty }
             connection.address = "192.168.1.21"
             late.answerNow()
-            try await eventually { late.closed == 1 }
-            try await Task.sleep(for: .milliseconds(30))
+            await attempt?.value
             XCTAssertNil(connection.connected)
             XCTAssertNil(connection.problem)
             XCTAssertEqual(connection.models, [])
@@ -119,12 +118,11 @@ final class ComputerConnectionTests: XCTestCase {
     func testEditingTheKeyDuringAnAttemptDropsItsAnswer() async throws {
         let late = ScriptedTransport(body: modelList("a"), late: true)
         let connection = connection(late, key: "wrong")
-        connection.connect()
+        let attempt = connection.connect()
         try await eventually { !late.requests.isEmpty }
         connection.keyText = "right"
         late.answerNow()
-        try await eventually { late.closed == 1 }
-        try await Task.sleep(for: .milliseconds(30))
+        await attempt?.value
         XCTAssertNil(connection.connected)
         XCTAssertNil(keys.saved)
     }
@@ -134,11 +132,11 @@ final class ComputerConnectionTests: XCTestCase {
             AppSettings.setComputerEnabled(true)
             let slow = ScriptedTransport(body: nil)
             let connection = connection(slow)
-            connection.connect()
+            let attempt = connection.connect()
             try await eventually { !slow.requests.isEmpty }
             if turnOff { AppSettings.setComputerEnabled(false); connection.turnedOff() } else { connection.cancel() }
-            try await eventually { slow.closed == 1 }
-            try await Task.sleep(for: .milliseconds(30))
+            await attempt?.value
+            XCTAssertEqual(slow.closed, 1)
             XCTAssertFalse(connection.connecting)
             XCTAssertNil(connection.problem)
         }
@@ -158,5 +156,52 @@ final class ComputerConnectionTests: XCTestCase {
         try await eventually { offline.problem != nil }
         XCTAssertEqual(offline.problem, RemoteError.offline.localizedDescription)
         XCTAssertTrue(transport.requests.isEmpty)
+    }
+
+    func testAClearedKeyStaysAway() async throws {
+        let base = try RemoteAddress.baseURL(from: "192.168.1.20", server: .lmStudio)
+        keys.saved = RemoteKey("key-one", for: base)
+        let transport = ScriptedTransport(body: modelList("a"))
+        let keys = keys
+        let first = connection(transport)
+        XCTAssertEqual(first.keyText, "key-one")
+        first.keyText = ""
+        first.appeared() // back from another tab
+        XCTAssertEqual(first.keyText, "")
+        XCTAssertNil(keys.saved)
+        await first.connect()?.value
+        XCTAssertNil(auth(transport))
+        let second = ComputerConnection(transport: transport, keys: KeyStore(load: { keys.saved }, save: { keys.saved = $0 }))
+        second.appeared() // the screen opened anew
+        XCTAssertEqual(second.keyText, "")
+    }
+
+    func testClearingAKeyLeavesAnotherAddressesKeyAlone() throws {
+        let other = try RemoteAddress.baseURL(from: "192.168.1.99", server: .lmStudio)
+        keys.saved = RemoteKey("key-other", for: other)
+        let connection = connection(ScriptedTransport(), key: "typed")
+        connection.keyText = ""
+        XCTAssertEqual(keys.saved?.value, "key-other")
+    }
+
+    func testANewKeyTypedBeforeTheNewAddressIsKept() async throws {
+        let one = ScriptedTransport(body: modelList("a")), two = ScriptedTransport(body: modelList("b"))
+        let connection = connection(TransportQueue(one, two), key: "key-one")
+        await connection.connect()?.value
+        connection.keyText = ""
+        connection.keyText = "key-two"
+        connection.address = "192.168.1.21"
+        XCTAssertEqual(connection.keyText, "key-two")
+        await connection.connect()?.value
+        XCTAssertEqual(auth(two), "Bearer key-two")
+    }
+
+    /// Correcting a character doesn't free a key from its address.
+    func testAnEditedKeyStillBelongsToItsAddress() async throws {
+        let connection = connection(ScriptedTransport(body: modelList("a")), key: "key-one")
+        await connection.connect()?.value
+        connection.keyText = "key-onee"
+        connection.address = "192.168.1.21"
+        XCTAssertEqual(connection.keyText, "")
     }
 }

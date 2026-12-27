@@ -18,16 +18,18 @@ struct RemoteKey: Codable, Equatable, Sendable, Redacted {
 }
 
 /// The key field on the computer screen. A key that was saved or used belongs to its
-/// address and is cleared when the address changes; one just typed waits for its first use.
+/// address, edits included, and is cleared when the address changes. One typed into an
+/// empty field is new: it belongs to no address until its first use.
 struct KeyField: Equatable, Redacted {
-    var text = ""
+    var text = "" {
+        didSet { if text.isEmpty { origin = nil } }
+    }
     private(set) var origin: String?
 
     /// `url` is nil while the address is incomplete. The saved key comes back only at its own address.
     mutating func addressChanged(to url: URL?, saved: RemoteKey?) {
         if let origin, origin != url.map(RemoteAddress.origin) {
             text = ""
-            self.origin = nil
         }
         if text.isEmpty, let url, let saved, saved.belongs(to: url) {
             text = saved.value

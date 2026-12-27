@@ -60,8 +60,9 @@ enum RemoteError: LocalizedError, Equatable {
     }
 }
 
-/// Where the server is. Only addresses on the local network are accepted, so a chat
-/// can't be sent to the internet by a mistyped address.
+/// Where the server is. Only addresses that look local are accepted. A single-word name
+/// ("nas") is one of them, but the network's DNS decides where it leads: a search domain
+/// or a dotless domain can take it outside. An IP address or a .local name is the safer choice.
 enum RemoteAddress {
     /// Turns what a person types ("192.168.1.20", "my-mac.local:1234", "http://…/v1")
     /// into the server's base URL, always ending in /v1.

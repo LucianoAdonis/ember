@@ -16,6 +16,14 @@ struct ComputerView: View {
                 Text("While you chat with one of these models, your messages go to your computer over your Wi-Fi without encryption, and Cinder can't check which computer answers at the address. Use it only on networks you trust.")
             }
 
+            // Always here while in use: the list below is gone until the next Connect.
+            if let model = session.remote?.model {
+                Section("In use") {
+                    LabeledContent(model.name, value: model.host)
+                    Button("Stop using") { Task { await session.disconnectComputer() } }
+                }
+            }
+
             if enabled {
                 Section {
                     Picker("Server", selection: $connection.server) {
@@ -85,8 +93,7 @@ struct ComputerView: View {
             }
             Spacer()
             if session.remote?.model == model {
-                Button("Stop using") { Task { await session.disconnectComputer() } }
-                    .buttonStyle(.bordered)
+                Text("In use").foregroundStyle(.secondary)
             } else {
                 Button("Use") { Task { await session.use(model) } }
                     .buttonStyle(.borderedProminent)

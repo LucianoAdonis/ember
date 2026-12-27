@@ -23,6 +23,12 @@ struct Measurement: Identifiable {
     var kind: Kind
 }
 
+/// The model a conversation belongs to.
+enum ChatOwner: Equatable {
+    case device(URL)
+    case computer(URL, model: String)
+}
+
 /// The loaded model, the conversation, and live device numbers.
 @MainActor
 @Observable
@@ -33,9 +39,8 @@ final class ChatSession {
     private(set) var loadedModel: ModelFile?
     /// A model on the person's computer. At most one of `engine` and `remote` is set.
     private(set) var remote: RemoteEngine?
-    /// The computer model the messages belong to. Disconnecting keeps them, and only this
-    /// model may continue them: another one never receives a chat it wasn't part of.
-    private(set) var remoteChat: RemoteModel?
+    /// The model `messages` belongs to, also while no model is in use.
+    private(set) var chatOwner: ChatOwner?
     private(set) var loadingModel: ModelFile?
     private(set) var isGenerating = false
     private(set) var isBenchmarking = false
@@ -58,6 +63,8 @@ final class ChatSession {
     /// Counts model switches. A switch waits for the last reply to end; if a newer one
     /// started meanwhile, the older gives up, so two engines are never set at once.
     private var switches = 0
+    /// The computer model a switch is waiting to install.
+    private var pendingRemote: RemoteModel?
     /// The person pressed Stop, as opposed to a disconnect, Offline mode or a failure.
     private var stoppedByPerson = false
     private var sampler: Timer?
@@ -74,8 +81,9 @@ final class ChatSession {
         loadingModel = model
         defer { loadingModel = nil }
         switches += 1
+        pendingRemote = nil
         await endReply()
-        dropModel() // free the previous model before loading the next one
+        dropModel() // free the previous model before loading the next one; its chat waits for the outcome
 
         let before = DeviceMetrics.snapshot()
         peakFootprint = before.footprintBytes
@@ -89,6 +97,7 @@ final class ChatSession {
 
         switch result {
         case .success(let engine):
+            takeChat(as: .device(model.url))
             self.engine = engine
             loadedModel = model
             measurements.append(Measurement(model: model.name, kind: .load(engine.report, before: before, after: after)))
@@ -108,27 +117,35 @@ final class ChatSession {
         guard loadingModel == nil else { return }
         switches += 1
         let id = switches
+        pendingRemote = model
         await endReply()
-        guard id == switches, AppSettings.computerEnabled else { return }
-        let sameChat = remoteChat.map { $0.baseURL == model.baseURL && $0.name == model.name } ?? false
-        dropModel(keepingChat: sameChat)
+        guard id == switches else { return }
+        // Read again after the wait: a new key may have been accepted meanwhile.
+        let model = pendingRemote ?? model
+        pendingRemote = nil
+        guard AppSettings.computerEnabled else { return }
+        dropModel()
+        takeChat(as: .computer(model.baseURL, model: model.name))
         remote = RemoteEngine(model: model, transport: transport)
-        remoteChat = model
     }
 
     /// Lets go of the computer's model, or of a switch to one, and keeps the conversation.
     func disconnectComputer() async {
         guard loadingModel == nil else { return } // that switch already leaves the computer
-        guard engine == nil else { return }
+        guard remote != nil || pendingRemote != nil else { return }
         switches += 1
         let id = switches
+        pendingRemote = nil
+        guard remote != nil else { return } // a model on this device stays
         await endReply()
         guard id == switches else { return }
         remote = nil
     }
 
-    /// A key accepted at `baseURL` replaces the one the active model was using there.
+    /// A key accepted at `baseURL` replaces the one used there by the active model, or by
+    /// the one about to be.
     func keyChanged(to key: RemoteKey?, at baseURL: URL) {
+        if pendingRemote?.baseURL == baseURL { pendingRemote?.key = key }
         guard let remote, remote.model.baseURL == baseURL, remote.model.key != key else { return }
         remote.use(key)
     }
@@ -137,9 +154,11 @@ final class ChatSession {
         guard loadingModel == nil else { return }
         switches += 1
         let id = switches
+        pendingRemote = nil
         await endReply()
         guard id == switches else { return }
         dropModel()
+        messages.removeAll()
     }
 
     /// Stops the reply in progress and waits until its engine is free.
@@ -150,13 +169,18 @@ final class ChatSession {
         }
     }
 
-    private func dropModel(keepingChat: Bool = false) {
+    private func dropModel() {
         engine = nil
         remote = nil
         loadedModel = nil
-        guard !keepingChat else { return }
-        remoteChat = nil
-        messages.removeAll()
+    }
+
+    /// Every model that is about to answer goes through here. A chat continues only with
+    /// the model it belongs to; for any other it starts empty, so none receives a chat it
+    /// wasn't part of.
+    private func takeChat(as owner: ChatOwner) {
+        if chatOwner != owner { messages.removeAll() }
+        chatOwner = owner
     }
 
     private func stopEngines() {
@@ -176,13 +200,14 @@ final class ChatSession {
         return true
     }
 
-    /// Replaces the last reply with a new one. The old one comes back unless the new one
-    /// is finished, or was stopped by the person with some text in it.
+    /// Replaces the last reply with a new one, or asks again for one that never came. The
+    /// old one comes back unless the new one has text and is finished, or was stopped by
+    /// the person.
     func regenerate() {
-        guard activeModelName != nil, !isGenerating, let old = messages.last, old.role == .assistant,
+        guard activeModelName != nil, !isGenerating, let last = messages.last, last.role != .notice,
               !isBlocked() else { return }
-        messages.removeLast()
-        respond(replacing: old)
+        if last.role == .assistant { messages.removeLast() }
+        respond(replacing: last.role == .assistant ? last : nil)
     }
 
     /// Tells the person when settings keep the computer's model from being reached.
@@ -248,9 +273,14 @@ final class ChatSession {
                 self?.lastError = RemoteEngine.message(for: error)
             }
             guard let self else { return }
-            if let old, let index = self.index(of: reply) {
-                let hasText = !self.messages[index].text.isEmpty
-                if !(hasText && (finished || self.stoppedByPerson)) { self.messages[index] = old }
+            if let index = self.index(of: reply) {
+                let isBlank = self.messages[index].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if let old, isBlank || !(finished || self.stoppedByPerson) {
+                    self.messages[index] = old
+                } else if isBlank {
+                    self.messages.remove(at: index)
+                }
+                if isBlank, finished { self.lastError = "The model sent an empty reply." }
             }
             self.isGenerating = false
         }
