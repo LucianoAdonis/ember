@@ -14,13 +14,18 @@ struct RemoteModel: Equatable, Sendable {
 /// Talks to the model server on the person's computer.
 @MainActor
 final class RemoteEngine {
-    let model: RemoteModel
+    private(set) var model: RemoteModel
     private let transport: any RemoteTransport
     private var task: Task<Void, Never>?
 
     init(model: RemoteModel, transport: any RemoteTransport) {
         self.model = model
         self.transport = transport
+    }
+
+    /// Replies from the next one on are asked for with `key`.
+    func use(_ key: RemoteKey?) {
+        model.key = key
     }
 
     // MARK: Requests

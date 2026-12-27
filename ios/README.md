@@ -100,21 +100,26 @@ share. Off until you turn it on. The code is in `Cinder/Remote/`.
   different one, it receives the chat and the key. Closing that gap needs encryption
   with a verified computer, which Cinder doesn't have.
 - Offline mode, or turning the connection off, ends a reply or a model listing in
-  flight within about a tenth of a second and keeps the text that arrived. What was
-  already sent can't be taken back, and the server decides when it stops working on it.
+  flight at once and keeps the conversation. What was already sent can't be taken back,
+  and the server decides when it stops working on it.
+- A disconnected chat stays on screen and continues only with the same model at the same
+  address. Choosing another model starts a new chat, so the old one isn't sent to it.
+- A regenerated reply replaces the old one only if it finishes, or if you stop it after
+  some text arrived.
 - Only local addresses are accepted: private IPv4 ranges, `.local` names and
   single-label names. The App Transport Security exceptions in `project.yml` list the
-  same ranges. Redirects are refused.
+  same ranges. Redirects are refused, and the app says so.
 - iOS asks for the local network permission on the first connection. The simulator
   doesn't have that permission, so test it on a device.
 - No discovery yet: you type the address. The reply stops if Cinder leaves the screen.
 
 ### Tests
 
-`swift test` in this folder checks that code on a Mac or Linux, with a scripted
-transport in place of the network: no server, no sockets. `Package.swift` is only for
-this. It does not cover `HTTPTransport`, the Keychain (`ComputerKey`) or the screens,
-which need iOS.
+`swift test` in this folder checks that code, the chat session and the connection logic
+on a Mac or Linux, with a scripted transport in place of the network and stubs for
+llama.cpp and the device numbers (`Tests/Stubs`): no server, no sockets. `Package.swift`
+is only for this. It does not cover `HTTPTransport`, the Keychain (`ComputerKey`) or the
+screens, which need iOS.
 
 ## Known limits of the proof
 

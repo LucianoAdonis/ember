@@ -33,6 +33,9 @@ final class ChatSession {
     private(set) var loadedModel: ModelFile?
     /// A model on the person's computer. At most one of `engine` and `remote` is set.
     private(set) var remote: RemoteEngine?
+    /// The computer model the messages belong to. Disconnecting keeps them, and only this
+    /// model may continue them: another one never receives a chat it wasn't part of.
+    private(set) var remoteChat: RemoteModel?
     private(set) var loadingModel: ModelFile?
     private(set) var isGenerating = false
     private(set) var isBenchmarking = false
@@ -50,21 +53,29 @@ final class ChatSession {
     var sampling = SamplingParams()
     var lastError: String?
 
+    private let transport: any RemoteTransport
     private var generationTask: Task<Void, Never>?
+    /// Counts model switches. A switch waits for the last reply to end; if a newer one
+    /// started meanwhile, the older gives up, so two engines are never set at once.
+    private var switches = 0
+    /// The person pressed Stop, as opposed to a disconnect, Offline mode or a failure.
+    private var stoppedByPerson = false
     private var sampler: Timer?
 
-    init() {
+    init(transport: any RemoteTransport) {
+        self.transport = transport
         startSampling()
     }
 
     // MARK: Model
 
     func load(_ model: ModelFile) async {
-        await unload() // free the previous model before loading the next one
-        loadedModel = nil
-        messages.removeAll()
+        guard loadingModel == nil else { return }
         loadingModel = model
         defer { loadingModel = nil }
+        switches += 1
+        await endReply()
+        dropModel() // free the previous model before loading the next one
 
         let before = DeviceMetrics.snapshot()
         peakFootprint = before.footprintBytes
@@ -92,51 +103,109 @@ final class ChatSession {
     }
 
     /// Chats with a model on the person's computer instead of one on this device.
+    /// Coming back to the same model continues its chat.
     func use(_ model: RemoteModel) async {
         guard loadingModel == nil else { return }
-        await unload()
-        remote = RemoteEngine(model: model, transport: HTTPTransport())
+        switches += 1
+        let id = switches
+        await endReply()
+        guard id == switches, AppSettings.computerEnabled else { return }
+        let sameChat = remoteChat.map { $0.baseURL == model.baseURL && $0.name == model.name } ?? false
+        dropModel(keepingChat: sameChat)
+        remote = RemoteEngine(model: model, transport: transport)
+        remoteChat = model
+    }
+
+    /// Lets go of the computer's model, or of a switch to one, and keeps the conversation.
+    func disconnectComputer() async {
+        guard loadingModel == nil else { return } // that switch already leaves the computer
+        guard engine == nil else { return }
+        switches += 1
+        let id = switches
+        await endReply()
+        guard id == switches else { return }
+        remote = nil
+    }
+
+    /// A key accepted at `baseURL` replaces the one the active model was using there.
+    func keyChanged(to key: RemoteKey?, at baseURL: URL) {
+        guard let remote, remote.model.baseURL == baseURL, remote.model.key != key else { return }
+        remote.use(key)
     }
 
     func unload() async {
-        stopGenerating()
-        await generationTask?.value // the engine's queue keeps it alive until the reply ends
+        guard loadingModel == nil else { return }
+        switches += 1
+        let id = switches
+        await endReply()
+        guard id == switches else { return }
+        dropModel()
+    }
+
+    /// Stops the reply in progress and waits until its engine is free.
+    private func endReply() async {
+        while isGenerating {
+            stopEngines()
+            await generationTask?.value
+        }
+    }
+
+    private func dropModel(keepingChat: Bool = false) {
         engine = nil
         remote = nil
         loadedModel = nil
+        guard !keepingChat else { return }
+        remoteChat = nil
         messages.removeAll()
     }
 
-    // MARK: Chat
-
-    func send(_ text: String) {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, engine != nil || remote != nil, !isGenerating else { return }
-        messages.append(ChatMessage(role: .user, text: trimmed))
-        respond()
-    }
-
-    /// Replaces the last reply with a new one.
-    func regenerate() {
-        guard !isGenerating, messages.last?.role == .assistant else { return }
-        messages.removeLast()
-        respond()
-    }
-
-    /// Asks the engine to stop after the current token; the reply keeps its stats.
-    func stopGenerating() {
+    private func stopEngines() {
         engine?.stop()
         remote?.stop()
     }
 
+    // MARK: Chat
+
+    /// False when nothing was sent, so the text field can keep the message.
+    @discardableResult
+    func send(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, activeModelName != nil, !isGenerating, !isBlocked() else { return false }
+        messages.append(ChatMessage(role: .user, text: trimmed))
+        respond()
+        return true
+    }
+
+    /// Replaces the last reply with a new one. The old one comes back unless the new one
+    /// is finished, or was stopped by the person with some text in it.
+    func regenerate() {
+        guard activeModelName != nil, !isGenerating, let old = messages.last, old.role == .assistant,
+              !isBlocked() else { return }
+        messages.removeLast()
+        respond(replacing: old)
+    }
+
+    /// Tells the person when settings keep the computer's model from being reached.
+    private func isBlocked() -> Bool {
+        guard remote != nil, let block = AppSettings.computerBlock else { return false }
+        lastError = block.localizedDescription
+        return true
+    }
+
+    /// Asks the engine to stop after the current token; the reply keeps its stats.
+    func stopGenerating() {
+        stoppedByPerson = true
+        stopEngines()
+    }
+
     func clearChat() {
-        stopGenerating()
+        stopEngines()
         messages.removeAll()
         if let engine { Task { await engine.reset() } }
     }
 
-    private func respond() {
-        guard engine != nil || remote != nil, let modelName = activeModelName else { return }
+    private func respond(replacing old: ChatMessage? = nil) {
+        guard let modelName = activeModelName else { return }
         var turns: [ChatTurn] = []
         if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             turns.append(ChatTurn(role: "system", content: systemPrompt))
@@ -149,20 +218,24 @@ final class ChatSession {
         guard let events = engine?.generate(messages: turns, params: sampling)
             ?? remote?.generate(messages: turns, params: sampling) else { return }
 
-        messages.append(ChatMessage(role: .assistant, text: ""))
-        let index = messages.count - 1
+        let reply = ChatMessage(role: .assistant, text: "")
+        messages.append(reply)
+        stoppedByPerson = false
         isGenerating = true
         peakFootprint = DeviceMetrics.physicalFootprint()
 
         generationTask = Task { [weak self] in
+            var finished = false
             do {
                 for try await event in events {
                     guard let self else { return }
                     switch event {
                     case .text(let piece):
-                        if index < self.messages.count { self.messages[index].text += piece }
+                        // By id: the chat may have been cleared meanwhile.
+                        if let index = self.index(of: reply) { self.messages[index].text += piece }
                     case .finished(let stats):
-                        if index < self.messages.count { self.messages[index].stats = stats }
+                        finished = stats.stopReason != .cancelled
+                        if let index = self.index(of: reply) { self.messages[index].stats = stats }
                         self.notePeak(DeviceMetrics.physicalFootprint())
                         // The measurements are about this device.
                         guard !stats.onComputer else { continue }
@@ -171,10 +244,20 @@ final class ChatSession {
                     }
                 }
             } catch {
+                finished = false
                 self?.lastError = RemoteEngine.message(for: error)
             }
-            self?.isGenerating = false
+            guard let self else { return }
+            if let old, let index = self.index(of: reply) {
+                let hasText = !self.messages[index].text.isEmpty
+                if !(hasText && (finished || self.stoppedByPerson)) { self.messages[index] = old }
+            }
+            self.isGenerating = false
         }
+    }
+
+    private func index(of message: ChatMessage) -> Int? {
+        messages.lastIndex { $0.id == message.id }
     }
 
     /// Ember's lesson: reasoning blocks must not go back into the history.

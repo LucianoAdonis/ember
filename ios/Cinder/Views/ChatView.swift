@@ -8,7 +8,7 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if session.activeModelName == nil {
+            if session.activeModelName == nil, session.messages.isEmpty {
                 ContentUnavailableView(
                     "No model loaded",
                     systemImage: "shippingbox",
@@ -22,7 +22,14 @@ struct ChatView: View {
                         .padding(.vertical, 6)
                 }
                 messageList
-                inputBar
+                if session.activeModelName != nil {
+                    inputBar
+                } else {
+                    Text("Disconnected. To continue this chat, use the same model again in Models > On your computer. Choosing another model starts a new chat.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding()
+                }
             }
         }
         .navigationTitle(session.activeModelName ?? "Cinder")
@@ -45,7 +52,7 @@ struct ChatView: View {
                         MessageBubble(message: message, isStreaming: session.isGenerating && message.id == session.messages.last?.id)
                             .id(message.id)
                     }
-                    if !session.isGenerating, session.messages.last?.role == .assistant {
+                    if session.activeModelName != nil, !session.isGenerating, session.messages.last?.role == .assistant {
                         Button("Regenerate", systemImage: "arrow.clockwise") { session.regenerate() }
                             .font(.caption)
                             .buttonStyle(.bordered)
@@ -73,8 +80,7 @@ struct ChatView: View {
                 }
             } else {
                 Button {
-                    session.send(draft)
-                    draft = ""
+                    if session.send(draft) { draft = "" }
                 } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.title)
                 }

@@ -83,4 +83,16 @@ final class RemoteKeyTests: XCTestCase {
         // A key without an address can't be read back.
         XCTAssertThrowsError(try JSONDecoder().decode(RemoteKey.self, from: Data(secret.utf8)))
     }
+
+    func testKeysStayOutOfPrintedText() throws {
+        let key = try XCTUnwrap(RemoteKey(secret, for: url("192.168.1.20")))
+        var field = KeyField()
+        field.text = secret
+        let model = RemoteModel(baseURL: url("192.168.1.20"), key: key, name: "m")
+        for value in [key, field, model, Optional(key) as Any] as [Any] {
+            var dumped = ""
+            dump(value, to: &dumped)
+            for text in ["\(value)", String(reflecting: value), dumped] { XCTAssertFalse(text.contains(secret), text) }
+        }
+    }
 }

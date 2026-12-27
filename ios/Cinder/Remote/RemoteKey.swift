@@ -2,7 +2,7 @@ import Foundation
 
 /// An API key and the one address it may be sent to. This keeps a key from following an
 /// edited address; it does not prove which machine answers there.
-struct RemoteKey: Codable, Equatable, Sendable {
+struct RemoteKey: Codable, Equatable, Sendable, Redacted {
     let value: String
     let origin: String
 
@@ -19,7 +19,7 @@ struct RemoteKey: Codable, Equatable, Sendable {
 
 /// The key field on the computer screen. A key that was saved or used belongs to its
 /// address and is cleared when the address changes; one just typed waits for its first use.
-struct KeyField: Equatable {
+struct KeyField: Equatable, Redacted {
     var text = ""
     private(set) var origin: String?
 
@@ -42,4 +42,13 @@ struct KeyField: Equatable {
         origin = key?.origin
         return key
     }
+}
+
+/// Keeps a key out of anything printed, logged or dumped by accident.
+protocol Redacted: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {}
+
+extension Redacted {
+    var description: String { "\(Self.self)(hidden)" }
+    var debugDescription: String { description }
+    var customMirror: Mirror { Mirror(self, children: []) }
 }

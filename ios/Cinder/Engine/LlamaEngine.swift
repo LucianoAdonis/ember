@@ -1,36 +1,6 @@
 import Foundation
 import llama
 
-struct LoadOptions: Sendable, Equatable {
-    var contextLength: Int32 = 4096
-    /// Quantize the KV cache to q8_0 (needs flash attention). Roughly halves context memory.
-    var quantizedKV: Bool = false
-    /// Offload every layer to the GPU with Metal. Off runs on the CPU only.
-    var useGPU: Bool = true
-}
-
-struct LoadReport: Sendable {
-    var modelDescription: String
-    var fileBytes: UInt64
-    var parameterCount: UInt64
-    var loadSeconds: Double
-    var contextLength: Int32
-    var batchSize: Int32
-    var threads: Int32
-    var options: LoadOptions
-    /// The template text embedded in the GGUF, if any.
-    var chatTemplate: String?
-    /// True when llama.cpp did not recognize the model's template and chatml is used instead.
-    var usesFallbackTemplate: Bool
-}
-
-struct BenchmarkResult: Sendable, Codable {
-    var promptTokens: Int
-    var promptTokensPerSecond: Double
-    var generatedTokens: Int
-    var generationTokensPerSecond: Double
-}
-
 enum EngineError: LocalizedError {
     case modelLoadFailed(String)
     case contextFailed

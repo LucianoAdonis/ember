@@ -1,4 +1,7 @@
 import XCTest
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 @testable import CinderCore
 
 @MainActor
@@ -32,8 +35,6 @@ final class RemoteEngineTests: XCTestCase {
             return try await group.next()!
         }
     }
-    private struct TimedOut: Error {}
-
     private struct Reply: Sendable { var text = ""; var stats: GenerationStats?; var error: String?; var refusal: RemoteError? }
 
     /// Reads a reply to its end; `onText` runs after each piece.
@@ -157,6 +158,100 @@ final class RemoteEngineTests: XCTestCase {
             } catch { XCTAssertEqual(error as? RemoteError, expected) }
             XCTAssertTrue(transport.requests.isEmpty)
         }
+    }
+
+    /// Off again before anything could look at the setting: the notification alone must end it.
+    func testAQuickOfflineToggleStillEndsAReply() async throws {
+        for _ in 0..<20 {
+            let transport = ScriptedTransport()
+            transport.sendText("Hello")
+            let reply = try await collect(engine(transport).generate(messages: turns, params: .init())) { _ in
+                AppSettings.setOffline(true)
+                AppSettings.setOffline(false)
+            }
+            XCTAssertEqual(reply.text, "Hello")
+            XCTAssertEqual(reply.stats?.stopReason, .cancelled)
+            XCTAssertNil(reply.error)
+            XCTAssertEqual(transport.closed, 1)
+        }
+    }
+
+    func testOfflineModeActsAtOnce() async throws {
+        let transport = ScriptedTransport(answers: false)
+        let events = engine(transport).generate(messages: turns, params: .init())
+        try await waitForRequest(transport)
+        let start = Date()
+        AppSettings.setOffline(true)
+        _ = try await collect(events)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5)
+    }
+
+    /// The setting may flip exactly as the reply ends: whichever wins, the text stays and no error shows.
+    func testOfflineModeAsAReplyEnds() async throws {
+        for _ in 0..<50 {
+            AppSettings.setOffline(false)
+            let transport = ScriptedTransport()
+            transport.sendText("Hello")
+            let reply = try await collect(engine(transport).generate(messages: turns, params: .init())) { _ in
+                transport.finish()
+                AppSettings.setOffline(true)
+            }
+            XCTAssertEqual(reply.text, "Hello")
+            XCTAssertNotNil(reply.stats)
+            XCTAssertNil(reply.error)
+        }
+    }
+
+    // MARK: Refusals
+
+    func testRedirectsAreReportedAndNotFollowed() async throws {
+        let key = RemoteKey("made-up-key", for: first)
+        for status in [301, 302, 303, 307, 308] {
+            let transport = ScriptedTransport(status: status, body: Data())
+            do {
+                _ = try await RemoteEngine.models(baseURL: first, key: key, transport: transport)
+                XCTFail("\(status) taken for an answer")
+            } catch { XCTAssertEqual(error as? RemoteError, .redirected) }
+            XCTAssertEqual(transport.requests.count, 1)
+
+            transport.end()
+            let reply = try await collect(engine(transport, key: key).generate(messages: turns, params: .init()))
+            XCTAssertEqual(reply.refusal, .redirected)
+            XCTAssertEqual(transport.requests.count, 2)
+            XCTAssertEqual(Set(transport.requests.map { $0.url?.host() }), ["192.168.1.20"])
+        }
+    }
+
+    /// The delegate the app gives URLSession, called directly: the task is never started.
+    func testRedirectDelegateGivesNoNewRequest() throws {
+        let target = URL(string: "https://example.com/")!
+        let task = URLSession.shared.dataTask(with: first)
+        let answer = try XCTUnwrap(HTTPURLResponse(url: first, statusCode: 307, httpVersion: nil, headerFields: ["Location": "https://example.com/"]))
+        let followed = Followed()
+        NoRedirects().urlSession(.shared, task: task, willPerformHTTPRedirection: answer, newRequest: URLRequest(url: target)) {
+            followed.answers.append($0)
+        }
+        XCTAssertEqual(followed.answers, [nil])
+        task.cancel()
+    }
+    private final class Followed: @unchecked Sendable { var answers: [URLRequest?] = [] }
+
+    func testRefusedKeyAndMissingModel() async throws {
+        for (status, body, expected) in [(401, "", RemoteError.keyRefused), (403, "", .keyRefused),
+                                         (404, #"{"error":"model not found"}"#, .http(404, "model not found"))] {
+            let transport = ScriptedTransport(status: status)
+            transport.send(body)
+            transport.end()
+            let reply = try await collect(engine(transport).generate(messages: turns, params: .init()))
+            XCTAssertEqual(reply.refusal, expected)
+        }
+    }
+
+    func testChatCarriesTheKey() async throws {
+        let transport = ScriptedTransport()
+        transport.finish()
+        _ = try await collect(engine(transport, key: RemoteKey("made-up-key", for: first)).generate(messages: turns, params: .init()))
+        XCTAssertEqual(transport.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer made-up-key")
     }
 
     // MARK: Stop, and replies that must not be cut

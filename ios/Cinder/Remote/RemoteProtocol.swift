@@ -33,6 +33,7 @@ enum RemoteError: LocalizedError, Equatable {
     case interrupted
     case keyForAnotherServer
     case keyRefused
+    case redirected
     case http(Int, String)
     case server(String)
     case badAnswer
@@ -46,9 +47,10 @@ enum RemoteError: LocalizedError, Equatable {
         case .notLocal(let host): return "\(host) is not on your local network. Use the computer's local IPv4 address (192.168…, 10… or 172.16–31…) or its .local name."
         case .turnedOff: return "The connection to your computer is turned off. Turn it on in Models > On your computer."
         case .offline: return "Offline mode is on. Turn it off in Get Models to use your computer's models."
-        case .interrupted: return "Stopped, because the connection to your computer was turned off."
+        case .interrupted: return "Stopped, because Offline mode was turned on or the connection to your computer was turned off."
         case .keyForAnotherServer: return "The saved API key belongs to another address. Type the key for this one."
         case .keyRefused: return "The server refused the API key. Check it in Models > On your computer."
+        case .redirected: return "The server at that address points to another one, and Cinder doesn't follow it. Enter the model server's own address."
         case .http(let code, let detail): return detail.isEmpty ? "Your computer's server answered \(code)." : "Your computer's server answered \(code): \(detail)"
         case .server(let detail): return "Your computer's server reported an error: \(detail)"
         case .badAnswer: return "Something answered at that address, but not like a model server. Check the address and port."
@@ -69,8 +71,13 @@ enum RemoteAddress {
         guard let parts = URLComponents(string: typed.contains("://") ? typed : "http://" + typed),
               let scheme = parts.scheme?.lowercased(), scheme == "http" || scheme == "https",
               parts.user == nil, parts.password == nil,
-              let host = parts.host?.lowercased(), !host.isEmpty
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              !hasUnreadPort(typed, parts)
         else { throw RemoteError.badAddress }
+        // Other characters, escaped or not, can turn into dots later ("evil%E3%80%82com").
+        guard host.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-._".contains($0)) }) else {
+            throw RemoteError.badAddress
+        }
         guard isLocal(host) else { throw RemoteError.notLocal(host) }
 
         var url = URLComponents()
@@ -86,8 +93,19 @@ enum RemoteAddress {
         var path = parts.path
         while path.hasSuffix("/") { path.removeLast() }
         url.path = path.hasSuffix("/v1") ? path : path + "/v1"
-        guard let result = url.url else { throw RemoteError.badAddress }
+        guard let result = url.url, let finalHost = result.host() else { throw RemoteError.badAddress }
+        // What the request will really use, in case building the URL changed it.
+        guard isLocal(finalHost.lowercased()) else { throw RemoteError.notLocal(finalHost) }
         return result
+    }
+
+    /// A port too long to be a number is dropped without a word; the default must not replace it.
+    private static func hasUnreadPort(_ typed: String, _ parts: URLComponents) -> Bool {
+        guard parts.port == nil else { return false }
+        let rest = typed.range(of: "://").map { typed[$0.upperBound...] } ?? typed[...]
+        let authority = rest.prefix { !"/?#".contains($0) }
+        guard let colon = authority.lastIndex(of: ":") else { return false }
+        return authority.index(after: colon) != authority.endIndex
     }
 
     /// Scheme, host and port: what an API key is tied to. This names an address, not a
@@ -192,6 +210,7 @@ enum RemoteProtocol {
     }
 
     static func failure(status: Int, body: Data) -> RemoteError {
+        if (300..<400).contains(status) { return .redirected }
         if status == 401 || status == 403 { return .keyRefused }
         let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
         return .http(status, String((object.flatMap(errorDetail) ?? "").prefix(300)))

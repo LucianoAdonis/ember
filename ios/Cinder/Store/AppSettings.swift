@@ -16,5 +16,21 @@ enum AppSettings {
         if !computerEnabled { return .turnedOff }
         return offline ? .offline : nil
     }
+
+    /// Sent the moment talking to the computer stops being allowed. Requests in flight end
+    /// on it even if the setting is changed back at once.
+    static let computerBlocked = Notification.Name("CinderComputerBlocked")
+
+    // Every switch in the app goes through these two, so none is missed.
+    static func setOffline(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: offlineKey)
+        if on { NotificationCenter.default.post(name: computerBlocked, object: nil) }
+    }
+
+    static func setComputerEnabled(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: computerKey)
+        if !on { NotificationCenter.default.post(name: computerBlocked, object: nil) }
+    }
+
     static var adultConfirmed: Bool { UserDefaults.standard.bool(forKey: adultKey) }
 }
