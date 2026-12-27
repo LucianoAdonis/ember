@@ -6,9 +6,10 @@ struct ComputerView: View {
     @AppStorage(AppSettings.computerKey) private var enabled = false
     @AppStorage("computerAddress") private var address = ""
     @AppStorage("computerServer") private var server = ComputerServer.lmStudio
-    @State private var apiKey = ""
+    @State private var key = KeyField()
     @State private var models: [String] = []
     @State private var connected: URL?
+    @State private var connectedKey: RemoteKey?
     @State private var connecting = false
     @State private var problem: String?
 
@@ -17,7 +18,7 @@ struct ComputerView: View {
             Section {
                 Toggle("Use models on my computer", isOn: $enabled)
             } footer: {
-                Text("While you chat with one of these models, your messages go to your computer over your Wi-Fi without encryption. Use it only on networks you trust.")
+                Text("While you chat with one of these models, your messages go to your computer over your Wi-Fi without encryption, and Cinder can't check which computer answers at the address. Use it only on networks you trust.")
             }
 
             if enabled {
@@ -31,7 +32,7 @@ struct ComputerView: View {
                         .autocorrectionDisabled()
                         .submitLabel(.go)
                         .onSubmit { Task { await connect() } }
-                    SecureField("API key, if your server asks for one", text: $apiKey)
+                    SecureField("API key, if your server asks for one", text: $key.text)
                     Button {
                         Task { await connect() }
                     } label: {
@@ -64,19 +65,19 @@ struct ComputerView: View {
         }
         .navigationTitle("On your computer")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { apiKey = ComputerKey.load() }
+        .onAppear { addressChanged() }
         .onChange(of: enabled) { _, isOn in
             guard !isOn else { return }
             forget()
             if session.remote != nil { Task { await session.unload() } }
         }
-        // The list belongs to the address it came from.
-        .onChange(of: address) { forget() }
-        .onChange(of: server) { forget() }
+        // The list and the key belong to the address they came from.
+        .onChange(of: address) { addressChanged() }
+        .onChange(of: server) { addressChanged() }
     }
 
     private func row(_ name: String, at url: URL) -> some View {
-        let model = RemoteModel(baseURL: url, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines), name: name)
+        let model = RemoteModel(baseURL: url, key: connectedKey, name: name)
         return HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).lineLimit(2)
@@ -105,8 +106,15 @@ struct ComputerView: View {
         }
     }
 
+    private func addressChanged() {
+        let url = try? RemoteAddress.baseURL(from: address, server: server)
+        if url == nil || url != connected { forget() }
+        key.addressChanged(to: url, saved: ComputerKey.load())
+    }
+
     private func forget() {
         connected = nil
+        connectedKey = nil
         models = []
         problem = nil
     }
@@ -116,15 +124,16 @@ struct ComputerView: View {
         connecting = true
         defer { connecting = false }
         forget()
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let typed = (address, server)
         do {
             let url = try RemoteAddress.baseURL(from: address, server: server)
-            let found = try await RemoteEngine.models(baseURL: url, apiKey: key)
+            let used = key.key(for: url)
+            let found = try await RemoteEngine.models(baseURL: url, key: used, transport: HTTPTransport())
             guard typed == (address, server), enabled else { return } // changed while waiting
-            ComputerKey.save(key)
+            ComputerKey.save(used)
             models = found
             connected = url
+            connectedKey = used
         } catch {
             problem = RemoteEngine.message(for: error)
         }

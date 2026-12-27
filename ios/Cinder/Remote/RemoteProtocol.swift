@@ -29,6 +29,9 @@ enum RemoteError: LocalizedError, Equatable {
     case notLocal(String)
     case turnedOff
     case offline
+    /// Offline mode was turned on, or the computer connection off, during a request.
+    case interrupted
+    case keyForAnotherServer
     case keyRefused
     case http(Int, String)
     case server(String)
@@ -43,6 +46,8 @@ enum RemoteError: LocalizedError, Equatable {
         case .notLocal(let host): return "\(host) is not on your local network. Use the computer's local IPv4 address (192.168…, 10… or 172.16–31…) or its .local name."
         case .turnedOff: return "The connection to your computer is turned off. Turn it on in Models > On your computer."
         case .offline: return "Offline mode is on. Turn it off in Get Models to use your computer's models."
+        case .interrupted: return "Stopped, because the connection to your computer was turned off."
+        case .keyForAnotherServer: return "The saved API key belongs to another address. Type the key for this one."
         case .keyRefused: return "The server refused the API key. Check it in Models > On your computer."
         case .http(let code, let detail): return detail.isEmpty ? "Your computer's server answered \(code)." : "Your computer's server answered \(code): \(detail)"
         case .server(let detail): return "Your computer's server reported an error: \(detail)"
@@ -83,6 +88,14 @@ enum RemoteAddress {
         url.path = path.hasSuffix("/v1") ? path : path + "/v1"
         guard let result = url.url else { throw RemoteError.badAddress }
         return result
+    }
+
+    /// Scheme, host and port: what an API key is tied to. This names an address, not a
+    /// machine; another computer can hold the same address later or on another network.
+    static func origin(of url: URL) -> String {
+        let scheme = (url.scheme ?? "").lowercased()
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\((url.host() ?? "").lowercased()):\(port)"
     }
 
     /// Private IPv4 ranges, .local names and single-label names. Info.plist's ATS

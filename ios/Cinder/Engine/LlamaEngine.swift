@@ -1,26 +1,12 @@
 import Foundation
 import llama
 
-/// One message in the conversation as llama.cpp's chat template sees it.
-struct ChatTurn: Sendable, Equatable {
-    var role: String // "system", "user" or "assistant"
-    var content: String
-}
-
 struct LoadOptions: Sendable, Equatable {
     var contextLength: Int32 = 4096
     /// Quantize the KV cache to q8_0 (needs flash attention). Roughly halves context memory.
     var quantizedKV: Bool = false
     /// Offload every layer to the GPU with Metal. Off runs on the CPU only.
     var useGPU: Bool = true
-}
-
-struct SamplingParams: Sendable, Equatable {
-    var temperature: Float = 0.8
-    var minP: Float = 0.05
-    var repeatPenalty: Float = 1.1
-    var repeatLastN: Int32 = 64
-    var maxTokens: Int = 512
 }
 
 struct LoadReport: Sendable {
@@ -38,43 +24,11 @@ struct LoadReport: Sendable {
     var usesFallbackTemplate: Bool
 }
 
-enum StopReason: String, Sendable, Codable {
-    case endOfTurn = "end of turn"
-    case maxTokens = "token limit"
-    case contextFull = "context full"
-    case cancelled = "stopped"
-}
-
-struct GenerationStats: Sendable, Codable, Equatable {
-    var promptTokens: Int
-    /// Prompt tokens actually evaluated; the rest were reused from the KV cache.
-    var promptTokensEvaluated: Int
-    var promptSeconds: Double
-    var generatedTokens: Int
-    var generationSeconds: Double
-    var droppedTurns: Int
-    var stopReason: StopReason
-    /// The reply came from a server on the person's computer, not from this device.
-    var onComputer = false
-
-    var promptTokensPerSecond: Double {
-        promptSeconds > 0 ? Double(promptTokensEvaluated) / promptSeconds : 0
-    }
-    var generationTokensPerSecond: Double {
-        generationSeconds > 0 ? Double(generatedTokens) / generationSeconds : 0
-    }
-}
-
 struct BenchmarkResult: Sendable, Codable {
     var promptTokens: Int
     var promptTokensPerSecond: Double
     var generatedTokens: Int
     var generationTokensPerSecond: Double
-}
-
-enum GenerationEvent: Sendable {
-    case text(String)
-    case finished(GenerationStats)
 }
 
 enum EngineError: LocalizedError {

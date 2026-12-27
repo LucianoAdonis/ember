@@ -1,60 +1,47 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// One model on a server in the local network.
 struct RemoteModel: Equatable, Sendable {
     var baseURL: URL
-    var apiKey: String
+    var key: RemoteKey?
     var name: String
     var host: String { baseURL.host() ?? "" }
 }
 
-/// Talks to the model server on the person's computer. Nothing is cached on disk,
-/// system proxies are skipped and redirects are refused, so a chat goes to the
-/// address the person typed and nowhere else.
+/// Talks to the model server on the person's computer.
 @MainActor
 final class RemoteEngine {
     let model: RemoteModel
+    private let transport: any RemoteTransport
     private var task: Task<Void, Never>?
 
-    init(model: RemoteModel) {
+    init(model: RemoteModel, transport: any RemoteTransport) {
         self.model = model
+        self.transport = transport
     }
 
     // MARK: Requests
 
-    nonisolated private static func session(wait: Bool) -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]
-        if wait {
-            // Listing models is the first request, the one that brings up iOS's local
-            // network question; waiting lets it go through once the person allows it.
-            config.waitsForConnectivity = true
-            config.timeoutIntervalForRequest = 10
-            config.timeoutIntervalForResource = 30
-        } else {
-            // The server may load the model and read a long chat before its first byte.
-            config.timeoutIntervalForRequest = 300
-        }
-        return URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
-    }
-
-    nonisolated private static func request(_ path: String, baseURL: URL, apiKey: String) throws -> URLRequest {
-        guard AppSettings.computerEnabled else { throw RemoteError.turnedOff }
-        guard !AppSettings.offline else { throw RemoteError.offline }
+    nonisolated private static func request(_ path: String, baseURL: URL, key: RemoteKey?) throws -> URLRequest {
         var request = URLRequest(url: baseURL.appendingPathComponent(path))
-        if !apiKey.isEmpty { request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+        if let key {
+            guard key.belongs(to: baseURL) else { throw RemoteError.keyForAnotherServer }
+            request.setValue("Bearer \(key.value)", forHTTPHeaderField: "Authorization")
+        }
         return request
     }
 
     /// The models the server offers. Doubles as the connection test.
-    nonisolated static func models(baseURL: URL, apiKey: String) async throws -> [String] {
-        let request = try request("models", baseURL: baseURL, apiKey: apiKey)
-        let session = session(wait: true)
-        defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else { throw RemoteProtocol.failure(status: status, body: data) }
-        return try RemoteProtocol.modelIDs(from: data)
+    nonisolated static func models(baseURL: URL, key: RemoteKey?, transport: any RemoteTransport) async throws -> [String] {
+        let request = try request("models", baseURL: baseURL, key: key)
+        return try await RemoteGate.run {
+            let (status, body) = try await transport.data(for: request)
+            guard status == 200 else { throw RemoteProtocol.failure(status: status, body: body) }
+            return try RemoteProtocol.modelIDs(from: body)
+        }
     }
 
     // MARK: Generation
@@ -62,13 +49,18 @@ final class RemoteEngine {
     /// Streams a reply, with the same events the engine on the device sends.
     func generate(messages: [ChatTurn], params: SamplingParams) -> AsyncThrowingStream<GenerationEvent, Error> {
         let model = model
+        let transport = transport
         let (stream, continuation) = AsyncThrowingStream.makeStream(of: GenerationEvent.self)
         let task = Task.detached {
             do {
-                try await Self.run(model: model, messages: messages, params: params) { continuation.yield($0) }
+                try await RemoteGate.run {
+                    try await Self.run(model: model, messages: messages, params: params, transport: transport) { continuation.yield($0) }
+                }
                 continuation.finish()
             } catch {
-                continuation.finish(throwing: error)
+                // Stopped by the person or by Offline mode: what arrived stays, marked as stopped.
+                let stopped = Task.isCancelled || error as? RemoteError == .interrupted
+                continuation.finish(throwing: stopped ? nil : error)
             }
         }
         self.task = task
@@ -81,11 +73,11 @@ final class RemoteEngine {
         task?.cancel()
     }
 
-    nonisolated private static func run(
-        model: RemoteModel, messages: [ChatTurn], params: SamplingParams,
+    nonisolated private static func run<Transport: RemoteTransport>(
+        model: RemoteModel, messages: [ChatTurn], params: SamplingParams, transport: Transport,
         emit: @Sendable (GenerationEvent) -> Void
     ) async throws {
-        var request = try request("chat/completions", baseURL: model.baseURL, apiKey: model.apiKey)
+        var request = try request("chat/completions", baseURL: model.baseURL, key: model.key)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try RemoteProtocol.chatBody(
@@ -94,38 +86,37 @@ final class RemoteEngine {
             options: .init(temperature: Double(params.temperature), minP: Double(params.minP),
                            repeatPenalty: Double(params.repeatPenalty), maxTokens: params.maxTokens))
 
-        let session = session(wait: false)
-        defer { session.invalidateAndCancel() }
         let started = Date()
         var firstToken: Date?
         var reply = ReplyStream()
         do {
-            let (bytes, response) = try await session.bytes(for: request)
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200 else {
-                var body = Data()
-                for try await byte in bytes {
-                    body.append(byte)
-                    if body.count >= 16_384 { break }
+            try await transport.stream(request) { status, bytes in
+                guard status == 200 else {
+                    var body = Data()
+                    for try await byte in bytes {
+                        body.append(byte)
+                        if body.count >= 16_384 { break }
+                    }
+                    throw RemoteProtocol.failure(status: status, body: body)
                 }
-                throw RemoteProtocol.failure(status: status, body: body)
-            }
-            // Split on "\n" by hand: `bytes.lines` also splits on U+2028, which JSON may hold.
-            var line = Data()
-            reading: for try await byte in bytes {
-                guard byte == UInt8(ascii: "\n") else { line.append(byte); continue }
-                let event = try reply.read(line)
-                line.removeAll(keepingCapacity: true)
-                switch event {
-                case .none: break
-                case .text(let text):
-                    firstToken = firstToken ?? Date()
-                    emit(.text(text))
-                case .reasoning: firstToken = firstToken ?? Date()
-                case .done: break reading
+                // Split on "\n" by hand: `bytes.lines` also splits on U+2028, which JSON may hold.
+                var line = Data()
+                reading: for try await byte in bytes {
+                    guard byte == UInt8(ascii: "\n") else { line.append(byte); continue }
+                    if Task.isCancelled { break }
+                    let event = try reply.read(line)
+                    line.removeAll(keepingCapacity: true)
+                    switch event {
+                    case .none: break
+                    case .text(let text):
+                        firstToken = firstToken ?? Date()
+                        emit(.text(text))
+                    case .reasoning: firstToken = firstToken ?? Date()
+                    case .done: break reading
+                    }
                 }
+                if !Task.isCancelled, !line.isEmpty, case .text(let text) = try reply.read(line) { emit(.text(text)) }
             }
-            if !line.isEmpty, case .text(let text) = try reply.read(line) { emit(.text(text)) }
         } catch {
             // Stop is not a failure: keep what arrived.
             guard Task.isCancelled else { throw error }
@@ -163,12 +154,5 @@ final class RemoteEngine {
         default:
             return error.localizedDescription
         }
-    }
-}
-
-private final class NoRedirects: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        completionHandler(nil)
     }
 }

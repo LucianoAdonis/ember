@@ -91,14 +91,30 @@ share. Off until you turn it on. The code is in `Cinder/Remote/`.
 | Ollama | set `OLLAMA_HOST=0.0.0.0` and restart it | 11434 |
 | llama.cpp | `llama-server -m model.gguf --host 0.0.0.0` | 8080 |
 
-- The chat travels over plain HTTP, so use it only on networks you trust. An API key
-  (LM Studio can require one) is kept in the Keychain.
+- The chat and the API key travel over plain HTTP: anyone who can read the network's
+  traffic can read both. Use it only on networks you trust.
+- An API key (LM Studio can require one) is kept in the Keychain with the scheme, host
+  and port it was used at, and is never sent to another. Changing the address clears it.
+- **That tie is not proof of identity.** Cinder can't tell which machine answers at an
+  address. If another computer gets the same IP or `.local` name, on this network or a
+  different one, it receives the chat and the key. Closing that gap needs encryption
+  with a verified computer, which Cinder doesn't have.
+- Offline mode, or turning the connection off, ends a reply or a model listing in
+  flight within about a tenth of a second and keeps the text that arrived. What was
+  already sent can't be taken back, and the server decides when it stops working on it.
 - Only local addresses are accepted: private IPv4 ranges, `.local` names and
   single-label names. The App Transport Security exceptions in `project.yml` list the
   same ranges. Redirects are refused.
 - iOS asks for the local network permission on the first connection. The simulator
   doesn't have that permission, so test it on a device.
 - No discovery yet: you type the address. The reply stops if Cinder leaves the screen.
+
+### Tests
+
+`swift test` in this folder checks that code on a Mac or Linux, with a scripted
+transport in place of the network: no server, no sockets. `Package.swift` is only for
+this. It does not cover `HTTPTransport`, the Keychain (`ComputerKey`) or the screens,
+which need iOS.
 
 ## Known limits of the proof
 

@@ -95,7 +95,7 @@ final class ChatSession {
     func use(_ model: RemoteModel) async {
         guard loadingModel == nil else { return }
         await unload()
-        remote = RemoteEngine(model: model)
+        remote = RemoteEngine(model: model, transport: HTTPTransport())
     }
 
     func unload() async {
