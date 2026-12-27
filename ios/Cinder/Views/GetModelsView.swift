@@ -66,7 +66,7 @@ struct GetModelsView: View {
             Section {
                 Toggle("Offline mode", isOn: $offline)
             } footer: {
-                Text("Cinder only ever talks to huggingface.co and to GitHub for this list. Offline mode blocks both; chat always works offline.")
+                Text("Cinder only talks to huggingface.co, to GitHub for this list, and to your own computer if you turn that on in Models. Offline mode blocks all three; models on this device always work offline.")
             }
         }
         .navigationTitle("Get Models")

@@ -54,6 +54,8 @@ struct GenerationStats: Sendable, Codable, Equatable {
     var generationSeconds: Double
     var droppedTurns: Int
     var stopReason: StopReason
+    /// The reply came from a server on the person's computer, not from this device.
+    var onComputer = false
 
     var promptTokensPerSecond: Double {
         promptSeconds > 0 ? Double(promptTokensEvaluated) / promptSeconds : 0

@@ -8,18 +8,24 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if session.loadedModel == nil {
+            if session.activeModelName == nil {
                 ContentUnavailableView(
                     "No model loaded",
                     systemImage: "shippingbox",
-                    description: Text("Load a GGUF model in the Models tab.")
+                    description: Text("Load a GGUF model in the Models tab, or connect to one on your computer there.")
                 )
             } else {
+                if let host = session.remote?.model.host {
+                    Label("Running on your computer (\(host))", systemImage: "desktopcomputer")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 6)
+                }
                 messageList
                 inputBar
             }
         }
-        .navigationTitle(session.loadedModel?.name ?? "Cinder")
+        .navigationTitle(session.activeModelName ?? "Cinder")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -120,7 +126,9 @@ private struct MessageBubble: View {
         var parts = [
             String(format: "%.1f tok/s", s.generationTokensPerSecond),
             "\(s.generatedTokens) tok",
-            String(format: "prompt %d tok %.1f tok/s", s.promptTokensEvaluated, s.promptTokensPerSecond),
+            s.onComputer
+                ? String(format: "first token %.1f s", s.promptSeconds)
+                : String(format: "prompt %d tok %.1f tok/s", s.promptTokensEvaluated, s.promptTokensPerSecond),
         ]
         if s.stopReason != .endOfTurn { parts.append(s.stopReason.rawValue) }
         if s.droppedTurns > 0 { parts.append("\(s.droppedTurns) old turns dropped") }

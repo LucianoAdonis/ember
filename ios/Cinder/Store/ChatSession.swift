@@ -31,6 +31,8 @@ final class ChatSession {
 
     private(set) var engine: LlamaEngine?
     private(set) var loadedModel: ModelFile?
+    /// A model on the person's computer. At most one of `engine` and `remote` is set.
+    private(set) var remote: RemoteEngine?
     private(set) var loadingModel: ModelFile?
     private(set) var isGenerating = false
     private(set) var isBenchmarking = false
@@ -39,6 +41,9 @@ final class ChatSession {
     private(set) var live = DeviceMetrics.snapshot()
     /// Highest footprint seen since the current model started loading.
     private(set) var peakFootprint: UInt64 = 0
+
+    /// The name of the model that answers, wherever it runs.
+    var activeModelName: String? { loadedModel?.name ?? remote?.model.name }
 
     var systemPrompt = "You are a helpful, friendly assistant."
     var loadOptions = LoadOptions()
@@ -86,10 +91,18 @@ final class ChatSession {
         }
     }
 
+    /// Chats with a model on the person's computer instead of one on this device.
+    func use(_ model: RemoteModel) async {
+        guard loadingModel == nil else { return }
+        await unload()
+        remote = RemoteEngine(model: model)
+    }
+
     func unload() async {
         stopGenerating()
         await generationTask?.value // the engine's queue keeps it alive until the reply ends
         engine = nil
+        remote = nil
         loadedModel = nil
         messages.removeAll()
     }
@@ -98,7 +111,7 @@ final class ChatSession {
 
     func send(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, engine != nil, !isGenerating else { return }
+        guard !trimmed.isEmpty, engine != nil || remote != nil, !isGenerating else { return }
         messages.append(ChatMessage(role: .user, text: trimmed))
         respond()
     }
@@ -113,6 +126,7 @@ final class ChatSession {
     /// Asks the engine to stop after the current token; the reply keeps its stats.
     func stopGenerating() {
         engine?.stop()
+        remote?.stop()
     }
 
     func clearChat() {
@@ -122,7 +136,7 @@ final class ChatSession {
     }
 
     private func respond() {
-        guard let engine, let modelName = loadedModel?.name else { return }
+        guard engine != nil || remote != nil, let modelName = activeModelName else { return }
         var turns: [ChatTurn] = []
         if !systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             turns.append(ChatTurn(role: "system", content: systemPrompt))
@@ -132,15 +146,17 @@ final class ChatSession {
             turns.append(ChatTurn(role: message.role.rawValue, content: content))
         }
 
+        guard let events = engine?.generate(messages: turns, params: sampling)
+            ?? remote?.generate(messages: turns, params: sampling) else { return }
+
         messages.append(ChatMessage(role: .assistant, text: ""))
         let index = messages.count - 1
         isGenerating = true
         peakFootprint = DeviceMetrics.physicalFootprint()
-        let params = sampling
 
         generationTask = Task { [weak self] in
             do {
-                for try await event in engine.generate(messages: turns, params: params) {
+                for try await event in events {
                     guard let self else { return }
                     switch event {
                     case .text(let piece):
@@ -148,12 +164,14 @@ final class ChatSession {
                     case .finished(let stats):
                         if index < self.messages.count { self.messages[index].stats = stats }
                         self.notePeak(DeviceMetrics.physicalFootprint())
+                        // The measurements are about this device.
+                        guard !stats.onComputer else { continue }
                         self.measurements.append(Measurement(model: modelName, kind: .generation(
                             stats, peakFootprint: self.peakFootprint, snapshot: DeviceMetrics.snapshot())))
                     }
                 }
             } catch {
-                self?.lastError = error.localizedDescription
+                self?.lastError = RemoteEngine.message(for: error)
             }
             self?.isGenerating = false
         }

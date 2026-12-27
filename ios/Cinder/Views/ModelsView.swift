@@ -37,6 +37,16 @@ struct ModelsView: View {
                 Text("Budget right now: \(session.live.budgetBytes.byteString) (\(session.live.availableBytes.byteString) free). A Q4_K_M file needs about its own size plus 0.5 to 1.5 GB for context.")
             }
 
+            Section {
+                NavigationLink {
+                    ComputerView()
+                } label: {
+                    LabeledContent("On your computer", value: session.remote?.model.name ?? "")
+                }
+            } footer: {
+                Text("Chat with a bigger model running on a computer in your network.")
+            }
+
             Section("Load settings") {
                 Picker("Context", selection: $session.loadOptions.contextLength) {
                     ForEach([2048, 4096, 8192, 16384] as [Int32], id: \.self) { Text("\($0 / 1024)k").tag($0) }

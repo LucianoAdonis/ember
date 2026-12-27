@@ -76,8 +76,29 @@ The Get Models tab adds what the study's Phase 2 asks for:
 - **Downloads:** a background URLSession straight from Hugging Face; they keep going
   with the app closed, pause and resume, check free space first, and are verified
   against the SHA-256 before they appear in Models.
-- **Offline mode:** blocks every request; the app talks only to huggingface.co and to
-  GitHub for the catalog.
+- **Offline mode:** blocks every request; the app talks only to huggingface.co, to
+  GitHub for the catalog, and to your computer if you turn that on (next section).
+
+## Models on your computer
+
+Models > On your computer connects Cinder to a model server on a computer in the same
+network, through the OpenAI-compatible API that LM Studio, Ollama and llama.cpp's server
+share. Off until you turn it on. The code is in `Cinder/Remote/`.
+
+| Server | On the computer | Port |
+| --- | --- | --- |
+| LM Studio | Developer tab, start the server, Serve on Local Network | 1234 |
+| Ollama | set `OLLAMA_HOST=0.0.0.0` and restart it | 11434 |
+| llama.cpp | `llama-server -m model.gguf --host 0.0.0.0` | 8080 |
+
+- The chat travels over plain HTTP, so use it only on networks you trust. An API key
+  (LM Studio can require one) is kept in the Keychain.
+- Only local addresses are accepted: private IPv4 ranges, `.local` names and
+  single-label names. The App Transport Security exceptions in `project.yml` list the
+  same ranges. Redirects are refused.
+- iOS asks for the local network permission on the first connection. The simulator
+  doesn't have that permission, so test it on a device.
+- No discovery yet: you type the address. The reply stops if Cinder leaves the screen.
 
 ## Known limits of the proof
 
